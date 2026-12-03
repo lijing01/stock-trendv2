@@ -12,10 +12,17 @@ def trading_dates():
     return sorted({date.fromisoformat(str(x)[:10]) for x in frame['trade_date']})
 
 def selected_dates(calendar, end, days, start=None):
-    dates = [d for d in calendar if d <= end and (start is None or d >= start)]
+    if days < 1:
+        raise ValueError('days 必须为正数')
+    if start is not None and start > end:
+        raise ValueError('start 不能晚于 end')
+    dates = sorted({d for d in calendar if d <= end and (start is None or d >= start)})
     return dates if start is not None else dates[-days:]
 
 def is_final_date(day, now=None):
     now = now or datetime.now(SHANGHAI)
-    now = now.astimezone(SHANGHAI)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=SHANGHAI)
+    else:
+        now = now.astimezone(SHANGHAI)
     return day < now.date() or (day == now.date() and now.time() >= time(16))

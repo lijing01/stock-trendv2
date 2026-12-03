@@ -10,6 +10,13 @@ class SectorRepository:
     def close(self):
         self.db.close()
 
+    def available_dates(self, source, sector_type, end, days, start=None):
+        rows = self.db.execute('''SELECT DISTINCT trade_date FROM sector_coverage
+            WHERE source=? AND sector_type=? AND trade_date<=?
+              AND (? IS NULL OR trade_date>=?) ORDER BY trade_date DESC LIMIT ?''',
+            [source, sector_type, end, start, start, days if start is None else 2147483647]).fetchall()
+        return [row[0] for row in reversed(rows)]
+
     def rank(self, source, sector_type, start, end, top):
         return self.db.execute('''WITH ranked AS (
             SELECT trade_date, sector_id, sector_name, pct_change, source, status, fetched_at,

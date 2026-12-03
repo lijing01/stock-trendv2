@@ -25,7 +25,7 @@ class EastMoneyProvider(SectorProvider):
         sector_type = validate_sector_type(sector_type)
         frame = self._listing(sector_type)
         sectors = [
-            Sector("em", sector_type, str(row["板块代码"]), str(row["板块名称"]))
+            Sector("em", sector_type, str(row["板块代码"]), str(row["板块名称"]), mapping_quality="unverified")
             for _, row in frame.iterrows()
             if row.get("板块代码") is not None and row.get("板块名称") is not None
         ]

@@ -1,0 +1,13 @@
+trade_date,rank,sector_id,sector_name,pct_change,source,status
+2026-12-03,1,snapshot-1203-01,民爆,5.50,fixture,realtime
+2026-12-03,2,snapshot-1203-02,氟化工,4.35,fixture,realtime
+2026-12-03,3,snapshot-1203-03,环氧丙烷,4.33,fixture,realtime
+2026-12-03,4,snapshot-1203-04,中船系,4.23,fixture,realtime
+2026-12-02,1,history-1202-01,华为昇腾,6.56,fixture,final
+2026-12-02,2,history-1202-02,MLOps,6.04,fixture,final
+2026-12-02,3,history-1202-03,华为盘古,5.78,fixture,final
+2026-12-02,4,history-1202-04,华为欧拉,5.75,fixture,final
+2026-12-01,1,history-1201-01,稀土永磁,5.03,fixture,final
+2026-12-01,2,history-1201-02,MLCC,2.17,fixture,final
+2026-12-01,3,history-1201-03,兵装重组,1.97,fixture,final
+2026-12-01,4,history-1201-04,金属钴,1.89,fixture,final

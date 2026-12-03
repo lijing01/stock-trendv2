@@ -25,6 +25,13 @@ def invalid_reason(row):
 def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quarantine='reports/quarantine.jsonl', coverage_threshold=0.95):
     if not dates:
         raise ValueError('没有可同步的交易日')
+    if not 0 < coverage_threshold <= 1:
+        raise ValueError('coverage_threshold 必须在 (0, 1] 范围内')
+    calendar = sorted(set(calendar))
+    dates = sorted(set(dates))
+    calendar_set = set(calendar)
+    if any(day not in calendar_set for day in dates):
+        raise ValueError('同步日期必须来自交易日历')
     started = datetime.now(SHANGHAI)
     batch = uuid.uuid4().hex
     sectors = provider.list_sectors(sector_type)
@@ -33,15 +40,41 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
     chosen = [s for s in sectors if not sector_ids or s.sector_id in sector_ids]
     if not chosen:
         raise ValueError('未找到指定板块')
-    previous = [d for d in calendar if d < dates[0]]
-    fetch_start = previous[-1] if previous else dates[0]
     failures, invalid = [], []
     bars = []
+    fetched_sectors = 0
+    skipped_sectors = 0
+    successful_sectors = 0
+    # Current providers expose no reliable signal that today's closing bar has
+    # actually been published. Keep today out of formal history until such a
+    # source-specific confirmation is available, even after the local cutoff.
+    final_dates = [day for day in dates if day < started.date() and is_final_date(day, started)]
+    current_sector_ids = {sector.sector_id for sector in sectors}
     for sector in chosen:
         try:
             if sector.mapping_quality != 'stable_id':
                 raise ValueError('板块 ID 映射未验证')
-            rows = provider.fetch_daily(sector_type, sector.sector_id, fetch_start, dates[-1])
+            existing = {
+                row[0]
+                for row in repo.db.execute(
+                    """SELECT trade_date FROM sector_daily
+                       WHERE source=? AND sector_type=? AND sector_id=?
+                         AND trade_date BETWEEN ? AND ? AND status='final'
+                         AND pct_change IS NOT NULL""",
+                    [provider.source, sector_type, sector.sector_id, dates[0], dates[-1]],
+                ).fetchall()
+            }
+            # An explicit sector selection is a repair operation and therefore
+            # refreshes the requested range. Normal runs fetch only gaps.
+            missing = final_dates if sector_ids else [day for day in final_dates if day not in existing]
+            if not missing:
+                if final_dates:
+                    skipped_sectors += 1
+                continue
+            first_index = calendar.index(missing[0])
+            fetch_start = calendar[first_index - 1] if first_index else missing[0]
+            rows = provider.fetch_daily(sector_type, sector.sector_id, fetch_start, missing[-1])
+            fetched_sectors += 1
             by_date = {}
             for b in rows:
                 if (b.source, b.sector_type, b.sector_id) != (provider.source, sector_type, sector.sector_id):
@@ -49,12 +82,9 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
                 if b.trade_date in by_date:
                     raise ValueError('重复交易日')
                 by_date[b.trade_date] = b
-            for day in dates:
+            for day in missing:
                 bar = by_date.get(day)
                 if bar is None:
-                    continue
-                # Same-day publication completeness cannot be verified with the current providers.
-                if day >= started.date() or not is_final_date(day, started):
                     continue
                 row = asdict(bar)
                 if row.get('pct_change') is None and row.get('close') is not None:
@@ -70,6 +100,7 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
                 if row.get('status') != 'final':
                     continue
                 bars.append(row)
+            successful_sectors += 1
         except Exception as exc:
             failures.append(f'{sector.sector_id}: {type(exc).__name__}: {exc}')
             if getattr(exc, 'stop_batch', False):
@@ -87,14 +118,23 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
             db.execute('''INSERT INTO sector_daily VALUES ('''+','.join('?' for _ in COLUMNS)+''') ON CONFLICT(source,sector_type,sector_id,trade_date) DO UPDATE SET sector_name=excluded.sector_name, open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, pct_change=excluded.pct_change, pct_method=excluded.pct_method, volume=excluded.volume, amount=excluded.amount, fetched_at=excluded.fetched_at, available_at=excluded.available_at, status=excluded.status WHERE excluded.pct_change IS NOT NULL OR sector_daily.pct_change IS NULL''',[row.get(c) for c in COLUMNS])
         incomplete_days = []
         for day in dates:
-            valid = db.execute("SELECT count(*) FROM sector_daily WHERE source=? AND sector_type=? AND trade_date=? AND status='final' AND pct_change IS NOT NULL",[provider.source,sector_type,day]).fetchone()[0]
+            valid_ids = {
+                row[0]
+                for row in db.execute(
+                    """SELECT DISTINCT sector_id FROM sector_daily
+                       WHERE source=? AND sector_type=? AND trade_date=?
+                         AND status='final' AND pct_change IS NOT NULL""",
+                    [provider.source, sector_type, day],
+                ).fetchall()
+            }
+            valid = len(valid_ids & current_sector_ids)
             if valid < len(sectors) * coverage_threshold or day >= started.date():
                 incomplete_days.append(str(day))
             # A current directory is not a point-in-time historical universe.
             db.execute('''INSERT INTO sector_coverage VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source,sector_type,trade_date) DO UPDATE SET expected_count=excluded.expected_count, valid_count=excluded.valid_count, universe_status=excluded.universe_status, batch_id=excluded.batch_id, as_of=excluded.as_of''',[provider.source,sector_type,day,len(sectors),valid,'universe_unknown',batch,started])
-        db.execute('INSERT INTO sync_batch VALUES (?,?,?,?,?,?,?,?,?,?,?)',[batch,provider.source,sector_type,dates[-1],started,datetime.now(SHANGHAI),len(chosen),len(chosen)-len(failures),len(failures),'incomplete' if failures or invalid or incomplete_days else 'complete',('; '.join(failures) + ('; incomplete dates: ' + ', '.join(incomplete_days) if incomplete_days else ''))[:4000]])
+        db.execute('INSERT INTO sync_batch VALUES (?,?,?,?,?,?,?,?,?,?,?)',[batch,provider.source,sector_type,dates[-1],started,datetime.now(SHANGHAI),len(chosen),successful_sectors + skipped_sectors,len(failures),'incomplete' if failures or invalid or incomplete_days else 'complete',('; '.join(failures) + ('; incomplete dates: ' + ', '.join(incomplete_days) if incomplete_days else ''))[:4000]])
         db.execute('COMMIT')
     except Exception:
         db.execute('ROLLBACK')
         raise
-    return {'batch_id':batch,'bars':len(bars),'failures':failures,'quarantined':len(invalid),'incomplete_dates':incomplete_days}
+    return {'batch_id':batch,'bars':len(bars),'fetched_sectors':fetched_sectors,'skipped_sectors':skipped_sectors,'failures':failures,'quarantined':len(invalid),'incomplete_dates':incomplete_days}

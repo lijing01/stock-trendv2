@@ -32,3 +32,53 @@ def test_sync_retry_and_ranking(tmp_path):
     assert len(repo.rank('ths','industry',day,day,20)) == 0
     assert repo.db.execute('select count(*) from sector_daily').fetchone()[0] == 3
     repo.close()
+
+
+def test_ranking_excludes_invalid_rows_and_reports_coverage(tmp_path):
+    repo = SectorRepository(tmp_path/'rank.duckdb')
+    day = date(2025, 1, 3)
+    fetched = datetime(2025, 1, 3, 17, tzinfo=ZoneInfo('Asia/Shanghai'))
+    rows = [
+        ('ths','concept','b',day,'B',10,10,10,10,2.0,'reported',1,1,fetched,fetched,'final'),
+        ('ths','concept','a',day,'A',10,10,10,10,2.0,'reported',1,1,fetched,fetched,'final'),
+        ('ths','concept','c',day,'C',10,10,10,10,-1.0,'reported',1,1,fetched,fetched,'final'),
+        ('ths','concept','null',day,'Null',10,10,10,10,None,None,1,1,fetched,fetched,'final'),
+        ('ths','concept','draft',day,'Draft',10,10,10,10,9.0,'reported',1,1,fetched,fetched,'incomplete'),
+    ]
+    repo.db.executemany('INSERT INTO sector_daily VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+    repo.db.execute(
+        'INSERT INTO sector_coverage VALUES (?,?,?,?,?,?,?,?)',
+        ['ths','concept',day,5,3,'universe_unknown','batch',fetched],
+    )
+
+    ranked = repo.rank('ths','concept',day,day,20)
+
+    assert ranked.sector_id.tolist() == ['a','b','c']
+    assert ranked['rank'].tolist() == [1,2,3]
+    assert ranked.coverage.tolist() == pytest.approx([0.6,0.6,0.6])
+    assert ranked.universe_status.unique().tolist() == ['universe_unknown']
+    repo.close()
+
+
+def test_targeted_sync_keeps_full_catalog_as_coverage_denominator(tmp_path):
+    repo = SectorRepository(tmp_path/'targeted.duckdb')
+    provider = FakeProvider()
+    provider.fail = False
+    day = date(2025, 1, 3)
+
+    result = sync(
+        repo,
+        provider,
+        'concept',
+        [day],
+        [date(2025,1,2),day],
+        sector_ids=['a'],
+        quarantine=tmp_path/'bad.jsonl',
+    )
+    coverage = repo.coverage('ths','concept',day,day).iloc[0]
+
+    assert result['bars'] == 1
+    assert coverage['expected_count'] == 3
+    assert coverage['valid_count'] == 1
+    assert result['incomplete_dates'] == [str(day)]
+    repo.close()
