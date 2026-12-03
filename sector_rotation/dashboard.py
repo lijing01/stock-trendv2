@@ -5,11 +5,14 @@ from __future__ import annotations
 import os
 from datetime import date, timedelta
 from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 
 from sector_rotation.storage.repository import SectorRepository
+from sector_rotation.config import Config
 from sector_rotation.ui import (
     DASHBOARD_CSS,
     export_rank_csv,
@@ -44,7 +47,7 @@ def main() -> None:
         sector_type = st.radio("板块类型", ["concept", "industry"], horizontal=True)
         top_n = st.selectbox("Top N", [5, 10, 20, 50], index=2)
         period = st.selectbox("最近交易日", [5, 10, 20, 60, "自定义"], index=2)
-        end = st.date_input("结束日期", value=date.today())
+        end = st.date_input("结束日期", value=datetime.now(ZoneInfo("Asia/Shanghai")).date())
         if period == "自定义":
             start = st.date_input("开始日期", value=end - timedelta(days=30))
         else:
@@ -75,7 +78,8 @@ def main() -> None:
         return
 
     rows = rows.copy()
-    dates = sorted(pd.to_datetime(rows["trade_date"]).dt.date.unique(), reverse=True)
+    dates = sorted(set(pd.to_datetime(rows["trade_date"]).dt.date) |
+                   set(pd.to_datetime(coverage_rows["trade_date"]).dt.date), reverse=True)
     if period != "自定义":
         dates = dates[: int(period)]
         rows = rows[pd.to_datetime(rows["trade_date"]).dt.date.isin(dates)]
@@ -100,7 +104,10 @@ def main() -> None:
         "universe_status" in coverage_rows
         and coverage_rows["universe_status"].ne("known").any()
     )
-    if (not coverage_series.empty and coverage_series.lt(0.95).any()) or unknown_universe:
+    covered_dates = set(pd.to_datetime(coverage_rows["trade_date"]).dt.date) if not coverage_rows.empty else set()
+    missing_coverage = not set(dates).issubset(covered_dates) or coverage_series.isna().any()
+    threshold = Config().coverage_threshold
+    if missing_coverage or (not coverage_series.empty and coverage_series.lt(threshold).any()) or unknown_universe:
         state = "不完整"
     metrics = st.columns(4)
     metrics[0].metric("数据源", source.upper())
@@ -109,8 +116,10 @@ def main() -> None:
     metrics[3].metric("最后更新时间", "—" if pd.isna(last_update) else str(last_update))
     if unknown_universe:
         st.warning("历史板块总数未知：当前排名仅代表已观察到的板块范围，不能视为完整市场榜单。")
-    if not coverage_series.empty and coverage_series.lt(0.95).any():
-        st.warning("部分交易日覆盖率低于 95%，排名不完整；缺失板块不会以零值或假数据补齐。")
+    if missing_coverage:
+        st.warning("部分排名缺少覆盖率信息，无法确认完整性。")
+    if not coverage_series.empty and coverage_series.lt(threshold).any():
+        st.warning(f"部分交易日覆盖率低于 {threshold:.0%}，排名不完整；缺失板块不会以零值或假数据补齐。")
 
     grid = prepare_rotation_grid(rows, int(top_n), dates)
     st.markdown(render_grid_html(grid), unsafe_allow_html=True)

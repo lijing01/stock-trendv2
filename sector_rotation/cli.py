@@ -1,6 +1,7 @@
 import argparse
 import json
 from datetime import date, datetime
+from pathlib import Path
 from .config import Config
 from .services.calendar import SHANGHAI, trading_dates, selected_dates
 from .services.sync import sync
@@ -26,18 +27,23 @@ def main(argv=None):
         probe(args.source)
         return
     if args.days < 1 or (args.start and args.start > args.end): parser.error('日期范围或 days 无效')
-    dates = selected_dates(trading_dates(), args.end, args.days, args.start)
-    if not dates: raise SystemExit('指定范围内没有交易日')
     cfg = Config(); cfg.prepare()
-    repo = SectorRepository(cfg.db_path)
+    if args.command == 'rank' and not Path(cfg.db_path).exists():
+        raise SystemExit('数据库不存在，请先同步数据')
+    repo = SectorRepository(cfg.db_path, read_only=args.command == 'rank')
     try:
         if args.command == 'rank':
             if args.top < 1: parser.error('top 必须为正数')
+            dates = repo.available_dates(args.source,args.type,args.end,args.days,args.start)
+            if not dates: raise SystemExit('指定范围内没有已同步交易日')
             print(repo.rank(args.source,args.type,dates[0],dates[-1],args.top).to_string(index=False))
         else:
             from .providers import get_provider
+            calendar = trading_dates()
+            dates = selected_dates(calendar, args.end, args.days, args.start)
+            if not dates: raise SystemExit('指定范围内没有交易日')
             provider = get_provider(args.source, interval=cfg.interval, retries=cfg.retries)
-            result = sync(repo, provider, args.type, dates, trading_dates(), args.sector, coverage_threshold=cfg.coverage_threshold)
+            result = sync(repo, provider, args.type, dates, calendar, args.sector, coverage_threshold=cfg.coverage_threshold)
             print(json.dumps(result, ensure_ascii=False))
             if result['failures'] or result['quarantined'] or result['incomplete_dates']: raise SystemExit(1)
     finally: repo.close()
