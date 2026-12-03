@@ -1,0 +1,100 @@
+import json
+import math
+import uuid
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from .calendar import SHANGHAI, is_final_date
+
+COLUMNS = ['source','sector_type','sector_id','trade_date','sector_name','open','high','low','close','pct_change','pct_method','volume','amount','fetched_at','available_at','status']
+
+def invalid_reason(row):
+    for key in ('open','high','low','close','pct_change','volume','amount'):
+        value = row.get(key)
+        if value is not None and not math.isfinite(float(value)):
+            return f'{key} non-finite'
+    o,h,l,c = (row.get(k) for k in ('open','high','low','close'))
+    if any(x is not None and x <= 0 for x in (o,h,l,c)):
+        return 'non-positive price'
+    if h is not None and l is not None and (h < l or any(x is not None and not l <= x <= h for x in (o,c))):
+        return 'invalid OHLC'
+    if any(row.get(k) is not None and row[k] < 0 for k in ('volume','amount')):
+        return 'negative volume or amount'
+    return None
+
+def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quarantine='reports/quarantine.jsonl', coverage_threshold=0.95):
+    if not dates:
+        raise ValueError('没有可同步的交易日')
+    started = datetime.now(SHANGHAI)
+    batch = uuid.uuid4().hex
+    sectors = provider.list_sectors(sector_type)
+    if not sectors:
+        raise RuntimeError('板块目录为空，未写入批次')
+    chosen = [s for s in sectors if not sector_ids or s.sector_id in sector_ids]
+    if not chosen:
+        raise ValueError('未找到指定板块')
+    previous = [d for d in calendar if d < dates[0]]
+    fetch_start = previous[-1] if previous else dates[0]
+    failures, invalid = [], []
+    bars = []
+    for sector in chosen:
+        try:
+            if sector.mapping_quality != 'stable_id':
+                raise ValueError('板块 ID 映射未验证')
+            rows = provider.fetch_daily(sector_type, sector.sector_id, fetch_start, dates[-1])
+            by_date = {}
+            for b in rows:
+                if (b.source, b.sector_type, b.sector_id) != (provider.source, sector_type, sector.sector_id):
+                    raise ValueError('来源或板块 ID 不匹配')
+                if b.trade_date in by_date:
+                    raise ValueError('重复交易日')
+                by_date[b.trade_date] = b
+            for day in dates:
+                bar = by_date.get(day)
+                if bar is None:
+                    continue
+                # Same-day publication completeness cannot be verified with the current providers.
+                if day >= started.date() or not is_final_date(day, started):
+                    continue
+                row = asdict(bar)
+                if row.get('pct_change') is None and row.get('close') is not None:
+                    idx = calendar.index(day)
+                    prev = by_date.get(calendar[idx-1]) if idx else None
+                    if prev and prev.close and prev.close > 0:
+                        row['pct_change'] = 100 * (row['close']/prev.close-1)
+                        row['pct_method'] = 'calculated'
+                reason = invalid_reason(row)
+                if reason:
+                    invalid.append({'batch_id':batch, 'reason':reason, 'row':row})
+                    continue
+                if row.get('status') != 'final':
+                    continue
+                bars.append(row)
+        except Exception as exc:
+            failures.append(f'{sector.sector_id}: {type(exc).__name__}: {exc}')
+            if getattr(exc, 'stop_batch', False):
+                break
+    if invalid:
+        p = Path(quarantine); p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open('a', encoding='utf-8') as f:
+            for item in invalid: f.write(json.dumps(item, ensure_ascii=False, default=str)+'\n')
+    db = repo.db
+    db.execute('BEGIN TRANSACTION')
+    try:
+        for s in chosen:
+            db.execute('''INSERT INTO sector_info VALUES (?,?,?,?,?,?) ON CONFLICT(source,sector_type,sector_id) DO UPDATE SET sector_name=excluded.sector_name,last_seen=excluded.last_seen''',[s.source,s.sector_type,s.sector_id,s.sector_name,started.date(),started.date()])
+        for row in bars:
+            db.execute('''INSERT INTO sector_daily VALUES ('''+','.join('?' for _ in COLUMNS)+''') ON CONFLICT(source,sector_type,sector_id,trade_date) DO UPDATE SET sector_name=excluded.sector_name, open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, pct_change=excluded.pct_change, pct_method=excluded.pct_method, volume=excluded.volume, amount=excluded.amount, fetched_at=excluded.fetched_at, available_at=excluded.available_at, status=excluded.status WHERE excluded.pct_change IS NOT NULL OR sector_daily.pct_change IS NULL''',[row.get(c) for c in COLUMNS])
+        incomplete_days = []
+        for day in dates:
+            valid = db.execute("SELECT count(*) FROM sector_daily WHERE source=? AND sector_type=? AND trade_date=? AND status='final' AND pct_change IS NOT NULL",[provider.source,sector_type,day]).fetchone()[0]
+            if valid < len(sectors) * coverage_threshold or day >= started.date():
+                incomplete_days.append(str(day))
+            # A current directory is not a point-in-time historical universe.
+            db.execute('''INSERT INTO sector_coverage VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source,sector_type,trade_date) DO UPDATE SET expected_count=excluded.expected_count, valid_count=excluded.valid_count, universe_status=excluded.universe_status, batch_id=excluded.batch_id, as_of=excluded.as_of''',[provider.source,sector_type,day,len(sectors),valid,'universe_unknown',batch,started])
+        db.execute('INSERT INTO sync_batch VALUES (?,?,?,?,?,?,?,?,?,?,?)',[batch,provider.source,sector_type,dates[-1],started,datetime.now(SHANGHAI),len(chosen),len(chosen)-len(failures),len(failures),'incomplete' if failures or invalid or incomplete_days else 'complete',('; '.join(failures) + ('; incomplete dates: ' + ', '.join(incomplete_days) if incomplete_days else ''))[:4000]])
+        db.execute('COMMIT')
+    except Exception:
+        db.execute('ROLLBACK')
+        raise
+    return {'batch_id':batch,'bars':len(bars),'failures':failures,'quarantined':len(invalid),'incomplete_dates':incomplete_days}
