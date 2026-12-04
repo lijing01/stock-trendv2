@@ -9,12 +9,10 @@ from sector_rotation.providers.base import (
     ProviderError,
     RateLimited,
     SectorProvider,
-    UnsupportedCapability,
     as_float,
     validate_sector_type,
 )
 from sector_rotation.providers.em import EastMoneyProvider
-from sector_rotation.providers.ths import ThsProvider
 
 
 class StubProvider(SectorProvider):
@@ -127,40 +125,3 @@ def test_em_provider_maps_catalog_history_and_snapshot_offline() -> None:
     assert [(item.sector_id, item.pct_change, item.status) for item in snapshots] == [
         ("BK001", 3.2, "realtime")
     ]
-
-
-class ThsClient:
-    def stock_board_concept_name_ths(self):
-        return pd.DataFrame([{"code": "885001", "name": "板块乙"}])
-
-    def stock_board_concept_index_ths(self, **kwargs):
-        assert kwargs["symbol"] == "板块乙"
-        return pd.DataFrame(
-            [
-                {
-                    "日期": "2026-12-01",
-                    "开盘价": "20",
-                    "最高价": "21",
-                    "最低价": "19",
-                    "收盘价": "20.5",
-                    "成交量": "200",
-                    "成交额": "2000",
-                }
-            ]
-        )
-
-
-def test_ths_provider_marks_unverified_id_and_unsupported_capabilities() -> None:
-    provider = ThsProvider(client=ThsClient(), request_interval=0)
-    sector = provider.list_sectors("concept")[0]
-    assert sector.mapping_quality == "name_only"
-
-    bar = provider.fetch_daily("concept", sector.sector_id, date(2026, 12, 1), date(2026, 12, 2))[0]
-    assert bar.close == 20.5
-    assert bar.pct_change is None
-    assert bar.pct_method is None
-
-    with pytest.raises(UnsupportedCapability):
-        provider.fetch_snapshot("concept")
-    with pytest.raises(UnsupportedCapability):
-        provider.fetch_members("concept", sector.sector_id)

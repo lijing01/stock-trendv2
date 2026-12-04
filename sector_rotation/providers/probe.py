@@ -74,15 +74,13 @@ def _call(
 
 
 def _catalog_identity(source: str, row: Any) -> tuple[str, str]:
-    if source == "ths":
-        return str(row["code"]), str(row["name"])
     return str(row["板块代码"]), str(row["板块名称"])
 
 
 def run_probe(source: str, *, interval: float = 1.0, retries: int = 3) -> dict[str, Any]:
     """Probe a small real sample. Failures remain failures in the result."""
-    if source not in ("ths", "em"):
-        raise ValueError("source must be 'ths' or 'em'")
+    if source != "em":
+        raise ValueError("source must be 'em'")
     if interval < 0 or retries < 1:
         raise ValueError("invalid probe retry policy")
 
@@ -99,7 +97,7 @@ def run_probe(source: str, *, interval: float = 1.0, retries: int = 3) -> dict[s
     }
     operations: dict[str, Any] = report["operations"]
 
-    suffixes = ("name", "index") if source == "ths" else ("name", "hist", "cons")
+    suffixes = ("name", "hist", "cons")
     for kind in ("concept", "industry"):
         functions: dict[str, Any] = {}
         for suffix in suffixes:
@@ -130,18 +128,15 @@ def run_probe(source: str, *, interval: float = 1.0, retries: int = 3) -> dict[s
             "status": "observed",
             "sector_id": sector_id,
             "sector_name": sector_name,
-            "mapping_quality": "name_only" if source == "ths" else "stable_id_candidate",
+            "mapping_quality": "stable_id_candidate",
         }
 
-        history_name = f"stock_board_{kind}_{'index_ths' if source == 'ths' else 'hist_em'}"
+        history_name = f"stock_board_{kind}_hist_em"
         history_function = getattr(ak, history_name, None)
         if history_function is not None:
-            if source == "ths":
-                kwargs = {"symbol": sector_name, "start_date": start.strftime("%Y%m%d"), "end_date": today.strftime("%Y%m%d")}
-            else:
-                kwargs = {"symbol": sector_id, "start_date": start.strftime("%Y%m%d"), "end_date": today.strftime("%Y%m%d"), "adjust": ""}
-                if "period" in inspect.signature(history_function).parameters:
-                    kwargs["period"] = "daily" if kind == "concept" else "日k"
+            kwargs = {"symbol": sector_id, "start_date": start.strftime("%Y%m%d"), "end_date": today.strftime("%Y%m%d"), "adjust": ""}
+            if "period" in inspect.signature(history_function).parameters:
+                kwargs["period"] = "daily" if kind == "concept" else "日k"
             _, result = _call(history_function, kwargs, interval=interval, retries=retries)
             result["request"] = kwargs
             operations[f"{kind}.history"] = result
@@ -149,25 +144,19 @@ def run_probe(source: str, *, interval: float = 1.0, retries: int = 3) -> dict[s
                 report["batch_status"] = "stopped_rate_limited"
                 return report
 
-        if source == "em":
-            members_function = getattr(ak, f"stock_board_{kind}_cons_em", None)
-            if members_function is not None:
-                _, result = _call(members_function, {"symbol": sector_id}, interval=interval, retries=retries)
-                result["request"] = {"symbol": sector_id}
-                operations[f"{kind}.members"] = result
-                if result.get("stop_batch"):
-                    report["batch_status"] = "stopped_rate_limited"
-                    return report
-            operations[f"{kind}.snapshot"] = {
-                "status": "observed_in_catalog",
-                "basis": catalog_name,
-                "columns": operations[f"{kind}.catalog"].get("columns", []),
-            }
-        else:
-            operations[f"{kind}.snapshot"] = {
-                "status": "unsupported",
-                "reason": "no verified same-basis all-sector THS snapshot API",
-            }
+        members_function = getattr(ak, f"stock_board_{kind}_cons_em", None)
+        if members_function is not None:
+            _, result = _call(members_function, {"symbol": sector_id}, interval=interval, retries=retries)
+            result["request"] = {"symbol": sector_id}
+            operations[f"{kind}.members"] = result
+            if result.get("stop_batch"):
+                report["batch_status"] = "stopped_rate_limited"
+                return report
+        operations[f"{kind}.snapshot"] = {
+            "status": "observed_in_catalog",
+            "basis": catalog_name,
+            "columns": operations[f"{kind}.catalog"].get("columns", []),
+        }
     return report
 
 
@@ -195,7 +184,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend((
         "## 判定边界",
         "",
-        "THS 历史接口以板块名称查询。一次目录和历史样本成功只能证明该名称在本次探测时可查询，不能证明代码与名称的历史稳定映射；在另有证据前维持 `name_only` 并禁止不可靠历史合并。EM 代码仅标为稳定 ID 候选，需结合多次探测及来源文档确认。",
+        "EM 代码仅标为稳定 ID 候选，需结合多次探测及来源文档确认。",
         "",
         "只有目录、历史字段、涨跌幅单位、收盘状态和 ID 映射均获得证据后，才可认定对应真实数据链路通过 P0。",
         "",
@@ -213,7 +202,7 @@ def probe(source: str, *, report_path: str | Path | None = None) -> dict[str, An
     if report_path is None:
         sections = [
             candidate.read_text(encoding="utf-8")
-            for candidate in (reports_dir / "provider_probe_ths.md", reports_dir / "provider_probe_em.md")
+            for candidate in (reports_dir / "provider_probe_em.md",)
             if candidate.exists()
         ]
         (reports_dir / "provider_probe.md").write_text("\n\n---\n\n".join(sections), encoding="utf-8")

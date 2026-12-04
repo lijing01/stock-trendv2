@@ -15,10 +15,10 @@ from sector_rotation.ui import (
 def ranking_rows() -> pd.DataFrame:
     return pd.DataFrame(
         [
-            {"trade_date": "2026-12-02", "rank": 1, "sector_id": "a", "sector_name": "华为昇腾", "pct_change": 6.56, "source": "ths", "status": "final"},
-            {"trade_date": "2026-12-02", "rank": 2, "sector_id": "b", "sector_name": "MLOps", "pct_change": 6.04, "source": "ths", "status": "final"},
-            {"trade_date": "2026-12-01", "rank": 1, "sector_id": "c", "sector_name": "稀土永磁", "pct_change": 5.03, "source": "ths", "status": "final"},
-            {"trade_date": "2026-12-01", "rank": 2, "sector_id": "d", "sector_name": "绿色板块", "pct_change": -1.25, "source": "ths", "status": "final"},
+            {"trade_date": "2026-12-02", "rank": 1, "sector_id": "a", "sector_name": "华为昇腾", "pct_change": 6.56, "source": "em", "status": "final"},
+            {"trade_date": "2026-12-02", "rank": 2, "sector_id": "b", "sector_name": "MLOps", "pct_change": 6.04, "source": "em", "status": "final"},
+            {"trade_date": "2026-12-01", "rank": 1, "sector_id": "c", "sector_name": "稀土永磁", "pct_change": 5.03, "source": "em", "status": "final"},
+            {"trade_date": "2026-12-01", "rank": 2, "sector_id": "d", "sector_name": "绿色板块", "pct_change": -1.25, "source": "em", "status": "final"},
         ]
     )
 
@@ -49,7 +49,7 @@ def test_csv_is_utf8_bom_and_long_form(ranking_rows: pd.DataFrame) -> None:
     assert exported.startswith(b"\xef\xbb\xbf")
     decoded = exported.decode("utf-8-sig")
     assert decoded.splitlines()[0] == "trade_date,rank,sector_id,sector_name,pct_change,source,status"
-    assert "2026-12-02,1,a,华为昇腾,6.56,ths,final" in decoded
+    assert "2026-12-02,1,a,华为昇腾,6.56,em,final" in decoded
 
 
 def test_sector_detail_compounds_returns_without_filling_missing() -> None:
