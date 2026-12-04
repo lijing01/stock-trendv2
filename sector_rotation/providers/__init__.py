@@ -11,7 +11,6 @@ from .base import (
     UnsupportedCapability,
 )
 from .em import EastMoneyProvider
-from .ths import ThsProvider
 
 
 def get_provider(
@@ -19,8 +18,6 @@ def get_provider(
 ) -> SectorProvider:
     """Build a configured provider from its storage/source identifier."""
     kwargs = {"request_interval": interval, "max_retries": retries}
-    if source == "ths":
-        return ThsProvider(**kwargs)
     if source == "em":
         return EastMoneyProvider(**kwargs)
     raise ValueError(f"unsupported provider source: {source}")
@@ -35,6 +32,5 @@ __all__ = [
     "SectorMember",
     "SectorProvider",
     "Snapshot",
-    "ThsProvider",
     "UnsupportedCapability",
 ]

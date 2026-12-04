@@ -13,7 +13,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('probe', 'sync', 'rank'):
         p = sub.add_parser(command)
-        p.add_argument('--source', choices=['ths','em'], default='ths')
+        p.add_argument('--source', choices=['em'], default='em')
         if command != 'probe':
             p.add_argument('--type', choices=['concept','industry'], default='concept')
             p.add_argument('--days', type=int, default=60 if command == 'sync' else 20)

@@ -43,7 +43,7 @@ def main() -> None:
 
     with st.sidebar:
         st.header("筛选")
-        source = st.selectbox("数据源", ["ths", "em"], index=0)
+        source = st.selectbox("数据源", ["em"], index=0)
         sector_type = st.radio("板块类型", ["concept", "industry"], horizontal=True)
         top_n = st.selectbox("Top N", [5, 10, 20, 50], index=2)
         period = st.selectbox("最近交易日", [5, 10, 20, 60, "自定义"], index=2)
