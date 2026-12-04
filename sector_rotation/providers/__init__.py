@@ -10,21 +10,19 @@ from .base import (
     Snapshot,
     UnsupportedCapability,
 )
-from .em import EastMoneyProvider
-
-
 def get_provider(
     source: str, interval: float = 1.0, retries: int = 3
 ) -> SectorProvider:
-    """Build a configured provider from its storage/source identifier."""
-    kwargs = {"request_interval": interval, "max_retries": retries}
-    if source == "em":
-        return EastMoneyProvider(**kwargs)
+    """Build a live provider once its P0 data contract has been verified."""
+    if source == "tdx":
+        raise UnsupportedCapability(
+            "TDX 正式数据源尚未通过 P0：稳定 ID、单位和收盘语义验证完成前，"
+            "仅支持离线 fixture 与 P0 探测"
+        )
     raise ValueError(f"unsupported provider source: {source}")
 
 __all__ = [
     "DailyBar",
-    "EastMoneyProvider",
     "get_provider",
     "ProviderError",
     "RateLimited",
