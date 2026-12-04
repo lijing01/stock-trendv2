@@ -1,4 +1,7 @@
+from datetime import datetime, timedelta
 from pathlib import Path
+
+from ..services.calendar import SHANGHAI
 
 class SectorRepository:
     def __init__(self, path, read_only=False):
@@ -33,3 +36,64 @@ class SectorRepository:
 
     def sector_history(self, source, sector_type, sector_id, start, end):
         return self.db.execute('''WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY trade_date ORDER BY pct_change DESC, sector_id) rank FROM sector_daily WHERE source=? AND sector_type=? AND status='final' AND pct_change IS NOT NULL) SELECT * FROM ranked WHERE sector_id=? AND trade_date BETWEEN ? AND ? ORDER BY trade_date DESC''',[source,sector_type,sector_id,start,end]).df()
+
+    def snapshot_rank(self, source, sector_type, top=20, batch_id=None, *, as_of=None, stale_after=timedelta(minutes=10), trading_days=None):
+        """Return one snapshot batch only, with coverage and freshness metadata."""
+        if top < 1:
+            raise ValueError('top 必须为正数')
+        if stale_after.total_seconds() <= 0:
+            raise ValueError('stale_after 必须为正数')
+        if as_of is not None and as_of.tzinfo is None:
+            raise ValueError('as_of 必须包含时区')
+        as_of = (as_of or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+        from ..services.intraday import is_trading_time
+        calendar_known = trading_days is not None
+        check_age = calendar_known and is_trading_time(as_of, trading_days)
+        if batch_id is None:
+            row = self.db.execute(
+                '''SELECT batch_id FROM snapshot_batch b
+                   WHERE source=? AND sector_type=?
+                     AND EXISTS (
+                       SELECT 1 FROM sector_snapshot s
+                       WHERE s.batch_id=b.batch_id AND s.status='realtime'
+                         AND s.pct_change IS NOT NULL AND isfinite(s.pct_change))
+                   ORDER BY started_at DESC LIMIT 1''',
+                [source, sector_type],
+            ).fetchone()
+            batch_id = row[0] if row is not None else ''
+        cutoff = as_of - stale_after
+        return self.db.execute(
+            '''WITH ranked AS (
+                 SELECT s.*,
+                   ROW_NUMBER() OVER (ORDER BY pct_change DESC, sector_id) AS rank
+                 FROM sector_snapshot s
+                 WHERE source=? AND sector_type=? AND batch_id=?
+                   AND status='realtime' AND pct_change IS NOT NULL AND isfinite(pct_change)
+               )
+               SELECT r.*, b.expected_count, b.valid_count, b.failed_count,
+                 b.status AS batch_status, b.error_summary,
+                 CASE WHEN b.expected_count > 0
+                   THEN b.valid_count::DOUBLE / b.expected_count ELSE NULL END AS coverage,
+                 (r.trade_date < ? OR (? AND r.fetched_at < ?)) AS is_stale,
+                 CASE WHEN r.trade_date < ? THEN 'stale'
+                      WHEN NOT ? THEN 'unknown'
+                      WHEN ? AND r.fetched_at < ? THEN 'stale'
+                      WHEN NOT ? THEN 'closed'
+                      ELSE 'current' END AS freshness_status,
+                 r.quote_at IS NOT NULL AS quote_time_available
+               FROM ranked r JOIN snapshot_batch b ON b.batch_id=r.batch_id
+               WHERE rank<=? ORDER BY rank''',
+            [source, sector_type, batch_id,
+             as_of.date(), check_age, cutoff,
+             as_of.date(), calendar_known, check_age, cutoff, check_age, top],
+        ).df()
+
+    def snapshot_batches(self, source, sector_type, trade_date=None):
+        """Expose capture evidence, including failed batches with no data rows."""
+        return self.db.execute(
+            '''SELECT b.* FROM snapshot_batch b
+               WHERE source=? AND sector_type=?
+                 AND (? IS NULL OR trade_date=?)
+               ORDER BY started_at DESC''',
+            [source, sector_type, trade_date, trade_date],
+        ).df()

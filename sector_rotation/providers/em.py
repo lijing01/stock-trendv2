@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import time
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -20,6 +21,7 @@ class EastMoneyProvider(SectorProvider):
             import akshare as client
         self.client = client
         self._catalog: dict[SectorType, dict[str, Sector]] = {}
+        self._snapshot_listing: dict[SectorType, tuple[float, Any]] = {}
 
     def list_sectors(self, sector_type: SectorType) -> list[Sector]:
         sector_type = validate_sector_type(sector_type)
@@ -30,6 +32,10 @@ class EastMoneyProvider(SectorProvider):
             if row.get("板块代码") is not None and row.get("板块名称") is not None
         ]
         self._catalog[sector_type] = {item.sector_id: item for item in sectors}
+        # Snapshot capture calls list_sectors immediately before fetch_snapshot.
+        # Reusing this validated response avoids mixing two independently paged
+        # realtime listings into one logical batch.
+        self._snapshot_listing[sector_type] = (time.monotonic(), frame)
         return sectors
 
     def fetch_daily(
@@ -57,7 +63,11 @@ class EastMoneyProvider(SectorProvider):
 
     def fetch_snapshot(self, sector_type: SectorType) -> list[Snapshot]:
         sector_type = validate_sector_type(sector_type)
-        frame = self._listing(sector_type)
+        cached = self._snapshot_listing.pop(sector_type, None)
+        if cached is not None and time.monotonic() - cached[0] <= 30:
+            frame = cached[1]
+        else:
+            frame = self._listing(sector_type)
         fetched_at = datetime.now(SHANGHAI)
         return [
             Snapshot(
@@ -82,7 +92,23 @@ class EastMoneyProvider(SectorProvider):
 
     def _listing(self, sector_type: SectorType):
         function = getattr(self.client, f"stock_board_{sector_type}_name_em")
-        return self._call(f"list_{sector_type}", function)
+
+        def fetch_validated_listing():
+            frame = function()
+            required = {"板块代码", "板块名称"}
+            if not required.issubset(frame.columns):
+                raise ValueError(f"EM {sector_type} 目录缺少必要字段")
+            identities = frame.loc[:, ["板块代码", "板块名称"]].dropna()
+            duplicate_ids = identities[identities.duplicated("板块代码", keep=False)]
+            if not duplicate_ids.empty:
+                sample = ", ".join(
+                    f"{row['板块代码']}:{row['板块名称']}"
+                    for _, row in duplicate_ids.head(6).iterrows()
+                )
+                raise ValueError(f"EM {sector_type} 分页目录包含重复 ID: {sample}")
+            return frame
+
+        return self._call(f"list_{sector_type}", fetch_validated_listing)
 
     def _resolve(self, sector_type: SectorType, sector_id: str) -> Sector:
         if sector_id not in self._catalog.get(sector_type, {}):

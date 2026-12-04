@@ -1,4 +1,4 @@
-"""Streamlit entry point for the P0 historical sector rotation dashboard."""
+"""Streamlit dashboard for intraday snapshots and confirmed daily rotation."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import streamlit as st
 
 from sector_rotation.storage.repository import SectorRepository
 from sector_rotation.config import Config
+from sector_rotation.services.calendar import trading_dates
 from sector_rotation.ui import (
     DASHBOARD_CSS,
     export_rank_csv,
@@ -23,6 +24,11 @@ from sector_rotation.ui import (
 
 
 DB_PATH = Path(os.environ.get("SECTOR_DB_PATH", "data/sector_rotation.duckdb"))
+
+
+@st.cache_data(ttl=3600)
+def _load_trading_calendar() -> list[date]:
+    return trading_dates()
 
 
 def _load_rankings(
@@ -43,7 +49,8 @@ def main() -> None:
 
     with st.sidebar:
         st.header("筛选")
-        source = st.selectbox("数据源", ["em"], index=0)
+        source = "tdx"
+        st.text_input("数据源", value="TDX", disabled=True)
         sector_type = st.radio("板块类型", ["concept", "industry"], horizontal=True)
         top_n = st.selectbox("Top N", [5, 10, 20, 50], index=2)
         period = st.selectbox("最近交易日", [5, 10, 20, 60, "自定义"], index=2)
@@ -59,11 +66,32 @@ def main() -> None:
         return
 
     if not DB_PATH.exists():
-        st.info(f"尚无本地数据。请先执行同步命令（数据库：{DB_PATH}）。")
+        st.info(
+            f"尚无本地 TDX 正式数据（数据库：{DB_PATH}）。"
+            "正式同步仍受 P0 稳定 ID、单位和收盘语义验证限制。"
+        )
         return
 
     try:
         repository = SectorRepository(DB_PATH, read_only=True)
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        try:
+            calendar = _load_trading_calendar()
+            calendar_error = None
+        except Exception as exc:
+            calendar = None
+            calendar_error = str(exc)
+        try:
+            snapshot_rows = repository.snapshot_rank(
+                source, sector_type, int(top_n), as_of=now,
+                stale_after=timedelta(minutes=10), trading_days=calendar,
+            )
+            snapshot_batches = repository.snapshot_batches(source, sector_type, now.date())
+            snapshot_error = None
+        except Exception as exc:
+            snapshot_rows = pd.DataFrame()
+            snapshot_batches = pd.DataFrame()
+            snapshot_error = str(exc)
         rows = _load_rankings(repository, source, sector_type, start, end, int(top_n))
         coverage_rows = repository.coverage(source, sector_type, start, end)
     except Exception as exc:  # Streamlit must turn local DB/provider failures into an explicit UI state.
@@ -72,6 +100,64 @@ def main() -> None:
         st.error(f"读取排名失败：{exc}")
         return
 
+    st.subheader("今日盘中")
+    if snapshot_error:
+        if "snapshot_batch" in snapshot_error or "sector_snapshot" in snapshot_error:
+            st.info("当前数据库尚未初始化盘中快照表；已有历史收盘数据仍可读取。")
+        else:
+            st.warning(f"盘中快照读取失败：{snapshot_error}")
+    elif snapshot_batches.empty:
+        st.info("TDX 盘中采集尚未开放；P0 通过前不会产生新的正式快照。")
+    else:
+        latest_batch = snapshot_batches.iloc[0]
+        showing_previous = (
+            not snapshot_rows.empty
+            and str(snapshot_rows.iloc[0]["batch_id"]) != str(latest_batch["batch_id"])
+        )
+        evidence = snapshot_rows.iloc[0] if not snapshot_rows.empty else latest_batch
+        expected = int(evidence["expected_count"] or 0)
+        valid = int(evidence["valid_count"] or 0)
+        failed = int(evidence["failed_count"] or 0)
+        batch_status = str(evidence.get("batch_status", evidence["status"]))
+        intraday_coverage = valid / expected if expected else float("nan")
+        fetched_at = snapshot_rows["fetched_at"].max() if not snapshot_rows.empty else latest_batch["finished_at"]
+        quote_at = snapshot_rows["quote_at"].max() if not snapshot_rows.empty else None
+        freshness = str(snapshot_rows.iloc[0]["freshness_status"]) if not snapshot_rows.empty else "unknown"
+        status = "盘中"
+        if batch_status != "complete" or intraday_coverage < Config().coverage_threshold:
+            status = "不完整"
+        elif freshness == "stale":
+            status = "已过期"
+        elif freshness == "closed":
+            status = "已收盘/休市"
+        elif freshness == "unknown":
+            status = "时效未知"
+        intraday_metrics = st.columns(5)
+        intraday_metrics[0].metric("批次状态", status)
+        intraday_metrics[1].metric("有效/总数", f"{valid}/{expected}")
+        intraday_metrics[2].metric("失败数", str(failed))
+        intraday_metrics[3].metric("覆盖率", "—" if pd.isna(intraday_coverage) else f"{intraday_coverage:.1%}")
+        intraday_metrics[4].metric("数据时间", str(quote_at) if pd.notna(quote_at) else str(fetched_at))
+        if pd.isna(quote_at):
+            st.caption("来源未提供报价时间，上方显示抓取时间。")
+        if showing_previous:
+            st.warning("最新采集批次失败，当前显示上一有效批次。")
+        if freshness == "stale":
+            st.warning("最新盘中批次已超过 10 分钟。")
+        if freshness == "unknown" and calendar_error:
+            st.warning(f"交易日历不可用，无法判断盘中数据是否过期：{calendar_error}")
+        if batch_status != "complete" or intraday_coverage < Config().coverage_threshold:
+            st.warning("最新批次覆盖不足，排名仅代表本批次有效板块。")
+        if latest_batch.get("error_summary"):
+            st.warning(f"最新采集错误：{latest_batch['error_summary']}")
+        if snapshot_rows.empty:
+            st.warning("最新批次没有有效板块数据。")
+        else:
+            display = snapshot_rows[["rank", "sector_name", "pct_change", "amount"]].copy()
+            display.columns = ["排名", "板块", "涨跌幅(%)", "成交额"]
+            st.dataframe(display, hide_index=True, use_container_width=True)
+
+    st.subheader("历史收盘")
     if rows.empty:
         repository.close()
         st.warning("所选日期范围没有已确认收盘的板块排名；可能是非交易日、同步失败或数据尚未收盘。")
