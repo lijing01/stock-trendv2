@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 
 from ..services.calendar import SHANGHAI
@@ -96,4 +97,79 @@ class SectorRepository:
                  AND (? IS NULL OR trade_date=?)
                ORDER BY started_at DESC''',
             [source, sector_type, trade_date, trade_date],
+        ).df()
+
+    def upsert_heat_scores(self, rows):
+        """Atomically replace complete V3 result groups without zero-filling factors."""
+        values = []
+        for row in rows:
+            values.append([
+                row['source'], row['sector_type'], row['sector_id'], row['trade_date'],
+                row['model_version'], row.get('score'), row.get('rs_score'),
+                row.get('persistence_score'), row.get('amount_score'),
+                row.get('trend_score'), row.get('breadth_score'), row.get('stage'),
+                row.get('available_at'), json.dumps(row.get('raw_factors'), ensure_ascii=False),
+                json.dumps(row.get('stage_evidence'), ensure_ascii=False),
+                row.get('data_status'),
+            ])
+        if not values:
+            return 0
+        groups = sorted({(row[0], row[1], row[3], row[4]) for row in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_heat_daily
+                   WHERE source=? AND sector_type=? AND trade_date=? AND model_version=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_heat_daily
+                   (source, sector_type, sector_id, trade_date, model_version,
+                    score, rs_score, persistence_score, amount_score, trend_score,
+                    breadth_score, stage, available_at, raw_factors,
+                    stage_evidence, data_status) VALUES
+                   (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def heat_scores(self, source, sector_type, trade_date, model_version, top=20):
+        if top < 1:
+            raise ValueError('top 必须为正数')
+        return self.db.execute(
+            '''SELECT source, sector_type, sector_id, trade_date, model_version,
+                 score, rs_score, persistence_score, amount_score, trend_score,
+                 breadth_score, stage, available_at, raw_factors,
+                 stage_evidence, data_status
+               FROM sector_heat_daily
+               WHERE source=? AND sector_type=? AND trade_date=? AND model_version=?
+               ORDER BY score DESC NULLS LAST, sector_id LIMIT ?''',
+            [source, sector_type, trade_date, model_version, top],
+        ).df()
+
+    def scoring_history(self, source, sector_type, dates, *, as_of=None):
+        """Load final rows for exact requested dates; absent dates stay absent and detectable."""
+        dates = list(dates)
+        if not dates:
+            return self.db.execute('SELECT * FROM sector_daily WHERE FALSE').df()
+        placeholders = ','.join('?' for _ in dates)
+        params = [as_of, as_of, source, sector_type, *dates, as_of, as_of]
+        return self.db.execute(
+            f'''SELECT d.*, c.expected_count, c.valid_count, c.universe_status,
+                 c.as_of AS coverage_as_of,
+                 CASE WHEN c.expected_count > 0
+                   THEN c.valid_count::DOUBLE / c.expected_count ELSE NULL END AS coverage
+               FROM sector_daily d
+               LEFT JOIN sector_coverage c ON c.source=d.source
+                 AND c.sector_type=d.sector_type AND c.trade_date=d.trade_date
+                 AND (? IS NULL OR c.as_of<=?)
+               WHERE d.source=? AND d.sector_type=?
+                 AND d.trade_date IN ({placeholders}) AND d.status='final'
+                 AND (? IS NULL OR (d.available_at IS NOT NULL AND d.available_at<=?))
+               ORDER BY d.trade_date, d.sector_id''',
+            params,
         ).df()

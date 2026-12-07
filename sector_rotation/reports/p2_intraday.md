@@ -89,3 +89,9 @@ CLI 参数检查已通过：
 ## 验收结论
 
 P2 的数据源无关离线实现和故障可观测性已具备。EM 证据已归档，不再作为验收前置条件。生产验收需在 TDX P0 通过后完成真实成功批次、连续采集、当前观察范围覆盖率、全量性、限流和页面冒烟验证。在此之前没有已验收的真实盘中采集链路。
+
+## 2026-12-07 TDX 实验适配器验证
+
+新增 `TdxExperimentalSnapshotProvider`，仅供隔离实验：校验目录与排行 ID、重复项及涨跌幅；报价时间和成交额留空，快照状态为 `incomplete`，不注册到正式 CLI。2026-12-07 10:15（北京时间）交易时段连接 easy_tdx，行业目录返回 128 条，排行返回 128 条且 ID 与目录一致，排行调用耗时 9.28 秒。该次仅为单次采样，不证明跨日稳定、全量性、报价时间、单位或连续采集可靠性；没有写入正式数据库。概念板块及页面真实展示仍待验证。
+
+离线测试：`PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/Users/jing.li7/personal/stock-trend/.venv/lib/python3.10/site-packages .venv/bin/python -m pytest -q -p no:cacheprovider sector_rotation/tests`，结果 43 passed。正式 TDX provider 门禁仍保留。
