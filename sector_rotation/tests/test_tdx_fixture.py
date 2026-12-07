@@ -47,3 +47,27 @@ def test_fixture_rejects_duplicate_catalog_codes():
     p.catalog['industry'] = pd.concat([p.catalog['industry'], p.catalog['industry']])
     with pytest.raises(ValueError, match='duplicate'):
         p.list_sectors('industry')
+
+
+def test_experimental_snapshot_maps_and_checks_catalog():
+    from easy_tdx import BoardType
+    from sector_rotation.providers.tdx import TdxExperimentalSnapshotProvider
+
+    class Client:
+        def get_board_list(self, board_type, count):
+            assert board_type == BoardType.HY
+            return pd.DataFrame([{'code': '881116', 'name': '渔业'}])
+
+        def get_board_ranking(self, board_type, top_n, sort_by):
+            assert board_type == BoardType.HY and top_n == 1
+            return pd.DataFrame([{'code': '881116', 'change_pct': 1.5, 'amount': 123}])
+
+    p = TdxExperimentalSnapshotProvider(Client(), request_interval=0)
+    assert p.list_sectors('industry')[0].mapping_quality == 'unverified'
+    snapshot = p.fetch_snapshot('industry')[0]
+    assert snapshot.pct_change == 1.5 and snapshot.amount is None
+    assert snapshot.quote_at is None and snapshot.fetched_at.tzinfo is not None
+    assert snapshot.status == 'incomplete'
+    p.client.get_board_ranking = lambda **kwargs: pd.DataFrame([{'code': 'other', 'change_pct': 1}])
+    with pytest.raises(ValueError, match='unknown or duplicate'):
+        p.fetch_snapshot('industry')
