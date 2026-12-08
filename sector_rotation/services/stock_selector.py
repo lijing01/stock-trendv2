@@ -1,0 +1,784 @@
+"""Intra-sector strong stock selector (Layer 1) and dual-sector M2 orchestrator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+import math
+from typing import Any, Mapping, Sequence
+
+from ..config import Config
+from .breadth import (
+    SectorBreadth,
+    StockDailyBar,
+    compute_sector_breadth,
+    enrich_stock_bar,
+    is_delisting_stock,
+    is_st_stock,
+)
+from .calendar import SHANGHAI
+from .clustering import cluster_concepts
+from .dual_scoring import (
+    ConceptModelVersion,
+    IndustryModelVersion,
+    score_concept_heat,
+    score_industry_strength,
+)
+from .lifecycle import SectorLifecycle, StageObservation, confirm_lifecycle
+from .resonance import (
+    QUADRANT_LABELS,
+    ResonanceResult,
+    StockResonance,
+    evaluate_dual_resonance,
+)
+from .scoring import BenchmarkDaily, SectorSeries, percentile_scores, score_hotspots
+
+
+AVOID_WINDOWS = frozenset({"avoid_fade", "avoid_dual_climax"})
+WINDOW_PRIORITY = {
+    "ideal_resonance": 0,
+    "active_resonance": 1,
+    "caution_market_climax": 2,
+    "observe_only": 3,
+    "avoid_dual_climax": 4,
+    "avoid_fade": 5,
+}
+
+
+@dataclass(frozen=True)
+class StockScreenResult:
+    stock_code: str
+    stock_name: str
+    trade_date: date
+    tradable: bool
+    passed: bool
+    reject_reasons: tuple[str, ...]
+    close: float | None
+    pct_change: float | None
+    amount: float | None
+    avg_amount_20d: float | None
+    r5: float | None
+    r10: float | None
+    stock_rs: float | None
+    ma10: float | None
+    prev_ma10: float | None
+    ma20: float | None
+    prev_ma20: float | None
+    trend_passed: bool
+    up_day_avg_amount: float | None
+    down_day_avg_amount: float | None
+    up_down_amount_ratio: float | None
+    volume_price_healthy: bool
+    high_volume_bearish: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stock_code": self.stock_code,
+            "stock_name": self.stock_name,
+            "trade_date": self.trade_date.isoformat(),
+            "tradable": self.tradable,
+            "passed": self.passed,
+            "reject_reasons": list(self.reject_reasons),
+            "close": self.close,
+            "pct_change": self.pct_change,
+            "amount": self.amount,
+            "avg_amount_20d": self.avg_amount_20d,
+            "r5": self.r5,
+            "r10": self.r10,
+            "stock_rs": round(self.stock_rs, 2) if self.stock_rs is not None else None,
+            "ma10": round(self.ma10, 4) if self.ma10 is not None else None,
+            "ma20": round(self.ma20, 4) if self.ma20 is not None else None,
+            "trend_passed": self.trend_passed,
+            "up_day_avg_amount": self.up_day_avg_amount,
+            "down_day_avg_amount": self.down_day_avg_amount,
+            "up_down_amount_ratio": (
+                round(self.up_down_amount_ratio, 3)
+                if self.up_down_amount_ratio is not None
+                else None
+            ),
+            "volume_price_healthy": self.volume_price_healthy,
+            "high_volume_bearish": self.high_volume_bearish,
+        }
+
+
+def _finite_pos(value: float | None) -> float | None:
+    if value is None or not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def _stock_ma(by_day: Mapping[date, StockDailyBar], days: Sequence[date], window: int, *, end_offset: int = 0) -> float | None:
+    stop = len(days) - end_offset
+    start = stop - window
+    if start < 0:
+        return None
+    closes: list[float] = []
+    for day in days[start:stop]:
+        bar = by_day.get(day)
+        if bar is None:
+            return None
+        close = _finite_pos(bar.close)
+        if close is None:
+            return None
+        closes.append(close)
+    return sum(closes) / window
+
+
+def _stock_return(by_day: Mapping[date, StockDailyBar], days: Sequence[date], periods: int) -> float | None:
+    if len(days) <= periods:
+        return None
+    curr_bar = by_day.get(days[-1])
+    prev_bar = by_day.get(days[-periods - 1])
+    if curr_bar is None or prev_bar is None:
+        return None
+    curr = _finite_pos(curr_bar.close)
+    prev = _finite_pos(prev_bar.close)
+    if curr is None or prev is None:
+        return None
+    return curr / prev - 1.0
+
+
+def _quantile(values: Sequence[float], q: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = q * (len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def screen_strong_stocks(
+    stock_bars_by_code: Mapping[str, Sequence[StockDailyBar]],
+    trading_days: Sequence[date],
+    *,
+    as_of: date,
+    rs_min_percentile: float = 80.0,
+    min_listing_bars: int = 60,
+    min_liquidity_quantile: float = 0.20,
+    amount_window_days: int = 10,
+    climax_vol_ratio: float = 2.0,
+    climax_drop_pct: float = -0.05,
+) -> tuple[dict[str, StockScreenResult], dict[str, Any]]:
+    """Run Layer-1 intra-sector strong stock screening across the tradable universe."""
+    calendar = list(trading_days)
+    if calendar != sorted(set(calendar)) or as_of not in calendar:
+        raise ValueError("trading_days must be sorted, unique, and contain as_of")
+    days = calendar[: calendar.index(as_of) + 1]
+    allowed_days = set(days)
+
+    indexed: dict[str, dict[date, StockDailyBar]] = {}
+    for code, series in stock_bars_by_code.items():
+        by_day: dict[date, StockDailyBar] = {}
+        for bar in series:
+            if bar.trade_date not in allowed_days:
+                continue
+            by_day[bar.trade_date] = enrich_stock_bar(bar)
+        indexed[str(code)] = by_day
+
+    # Pass 1: basic tradability & 20-day average amount
+    pre_tradable: dict[str, dict[str, Any]] = {}
+    excluded_counts = {
+        "missing_bar": 0,
+        "st_or_delisting": 0,
+        "suspended": 0,
+        "sub_new_lt_min_bars": 0,
+        "missing_liquidity": 0,
+        "low_liquidity_bottom_quantile": 0,
+    }
+    non_tradable_reasons: dict[str, tuple[str, ...]] = {}
+    stock_names: dict[str, str] = {}
+
+    for code in sorted(indexed):
+        by_day = indexed[code]
+        today = by_day.get(as_of)
+        name = (today.stock_name if today and today.stock_name else None) or code
+        stock_names[code] = name
+        if today is None:
+            excluded_counts["missing_bar"] += 1
+            non_tradable_reasons[code] = ("当日缺少行情",)
+            continue
+        if today.is_st or is_st_stock(name) or is_delisting_stock(name):
+            excluded_counts["st_or_delisting"] += 1
+            non_tradable_reasons[code] = ("ST/退市整理剔除",)
+            continue
+        if today.is_suspended or _finite_pos(today.close) is None or _finite_pos(today.volume) is None:
+            excluded_counts["suspended"] += 1
+            non_tradable_reasons[code] = ("停牌或无有效成交剔除",)
+            continue
+
+        # Listing age check: require >= min_listing_bars trading bars (and list_date age if provided)
+        valid_history_count = sum(1 for bar in by_day.values() if _finite_pos(bar.close) is not None)
+        if today.list_date is not None:
+            calendar_age = sum(1 for day in days if day >= today.list_date)
+            listing_age = min(valid_history_count, calendar_age) if len(days) >= min_listing_bars else calendar_age
+        else:
+            listing_age = valid_history_count
+        if listing_age < min_listing_bars:
+            excluded_counts["sub_new_lt_min_bars"] += 1
+            non_tradable_reasons[code] = (f"上市不足{min_listing_bars}个交易日({listing_age}日)",)
+            continue
+
+        # 20-day avg amount
+        recent_20 = days[-20:] if len(days) >= 20 else days
+        amts = [
+            _finite_pos(by_day[d].amount)
+            for d in recent_20
+            if d in by_day and not by_day[d].is_suspended and _finite_pos(by_day[d].amount) is not None
+        ]
+        min_liq_days = min(15, len(recent_20))
+        if len(amts) < min_liq_days or _finite_pos(today.amount) is None:
+            excluded_counts["missing_liquidity"] += 1
+            non_tradable_reasons[code] = ("近20日有效成交额样本不足",)
+            continue
+        avg_amount_20d = sum(amts) / len(amts)
+        pre_tradable[code] = {"today": today, "avg_amount_20d": avg_amount_20d}
+
+    liq_values = [item["avg_amount_20d"] for item in pre_tradable.values()]
+    liquidity_cutoff = _quantile(liq_values, min_liquidity_quantile) if len(liq_values) >= 2 else None
+
+    tradable_codes: list[str] = []
+    for code, item in pre_tradable.items():
+        if liquidity_cutoff is not None and item["avg_amount_20d"] < liquidity_cutoff:
+            excluded_counts["low_liquidity_bottom_quantile"] += 1
+            non_tradable_reasons[code] = (
+                f"近20日日均成交额低于全市场后{min_liquidity_quantile * 100:.0f}%阈值",
+            )
+            continue
+        tradable_codes.append(code)
+
+    # Pass 2: Stock RS across tradable universe
+    r5_map = {code: _stock_return(indexed[code], days, 5) for code in tradable_codes}
+    r10_map = {code: _stock_return(indexed[code], days, 10) for code in tradable_codes}
+    p_r5 = percentile_scores(r5_map)
+    p_r10 = percentile_scores(r10_map)
+
+    results: dict[str, StockScreenResult] = {}
+    for code in sorted(indexed):
+        by_day = indexed[code]
+        today = by_day.get(as_of)
+        name = stock_names[code]
+        if code in non_tradable_reasons:
+            results[code] = StockScreenResult(
+                stock_code=code,
+                stock_name=name,
+                trade_date=as_of,
+                tradable=False,
+                passed=False,
+                reject_reasons=non_tradable_reasons[code],
+                close=today.close if today else None,
+                pct_change=today.pct_change if today else None,
+                amount=today.amount if today else None,
+                avg_amount_20d=pre_tradable[code]["avg_amount_20d"] if code in pre_tradable else None,
+                r5=None,
+                r10=None,
+                stock_rs=None,
+                ma10=None,
+                prev_ma10=None,
+                ma20=None,
+                prev_ma20=None,
+                trend_passed=False,
+                up_day_avg_amount=None,
+                down_day_avg_amount=None,
+                up_down_amount_ratio=None,
+                volume_price_healthy=False,
+                high_volume_bearish=False,
+            )
+            continue
+
+        assert today is not None
+        avg_amount_20d = pre_tradable[code]["avg_amount_20d"]
+        r5 = r5_map[code]
+        r10 = r10_map[code]
+        pr5, pr10 = p_r5[code], p_r10[code]
+        stock_rs = (0.5 * pr5 + 0.5 * pr10) if (pr5 is not None and pr10 is not None) else None
+
+        ma10 = _stock_ma(by_day, days, 10, end_offset=0)
+        prev_ma10 = _stock_ma(by_day, days, 10, end_offset=1)
+        ma20 = _stock_ma(by_day, days, 20, end_offset=0)
+        prev_ma20 = _stock_ma(by_day, days, 20, end_offset=1)
+        close_val = _finite_pos(today.close)
+        trend_passed = (
+            close_val is not None
+            and ma10 is not None
+            and prev_ma10 is not None
+            and ma20 is not None
+            and prev_ma20 is not None
+            and close_val > ma20
+            and ma20 > prev_ma20
+            and ma10 > prev_ma10
+        )
+
+        # Volume-price supply/demand health over trailing amount_window_days
+        win_days = days[-amount_window_days:] if len(days) >= amount_window_days else []
+        up_amts: list[float] = []
+        down_amts: list[float] = []
+        for day in win_days:
+            bar = by_day.get(day)
+            if bar is None or bar.is_suspended:
+                continue
+            amt = _finite_pos(bar.amount)
+            pct = bar.pct_change
+            if amt is None or pct is None or not math.isfinite(pct):
+                continue
+            if pct > 0:
+                up_amts.append(amt)
+            elif pct < 0:
+                down_amts.append(amt)
+        up_avg = sum(up_amts) / len(up_amts) if up_amts else None
+        down_avg = sum(down_amts) / len(down_amts) if down_amts else None
+        if up_avg is not None and down_avg is not None and down_avg > 0:
+            up_down_ratio: float | None = up_avg / down_avg
+            supply_demand_ok = up_avg > down_avg
+        elif up_avg is not None and not down_amts:
+            up_down_ratio = None
+            supply_demand_ok = True
+        else:
+            up_down_ratio = None
+            supply_demand_ok = False
+
+        # Climax distribution bar check: sharp bearish drop on >= 2x prior 5d avg amount
+        prior5_days = days[-6:-1] if len(days) >= 6 else []
+        prior5_amts = [
+            _finite_pos(by_day[d].amount)
+            for d in prior5_days
+            if d in by_day and not by_day[d].is_suspended and _finite_pos(by_day[d].amount) is not None
+        ]
+        prior5_avg = sum(prior5_amts) / len(prior5_amts) if len(prior5_amts) == 5 else None
+        open_val = _finite_pos(today.open)
+        today_amt = _finite_pos(today.amount)
+        high_volume_bearish = bool(
+            prior5_avg is not None
+            and today_amt is not None
+            and today.pct_change is not None
+            and open_val is not None
+            and close_val is not None
+            and today.pct_change <= climax_drop_pct
+            and close_val < open_val
+            and today_amt >= climax_vol_ratio * prior5_avg
+        )
+
+        volume_price_healthy = supply_demand_ok and not high_volume_bearish
+        rejects: list[str] = []
+        if stock_rs is None:
+            rejects.append("个股RS缺失")
+        elif stock_rs < rs_min_percentile:
+            rejects.append(f"个股RS({stock_rs:.1f})<{rs_min_percentile:.0f}")
+        if not trend_passed:
+            rejects.append("未满足上涨趋势(close>MA20且MA20/MA10向上)")
+        if not supply_demand_ok:
+            rejects.append("近10日上涨日均成交额未大于下跌日均成交额")
+        if high_volume_bearish:
+            rejects.append("当日出现高位放巨量长阴派发信号")
+
+        results[code] = StockScreenResult(
+            stock_code=code,
+            stock_name=name,
+            trade_date=as_of,
+            tradable=True,
+            passed=not rejects,
+            reject_reasons=tuple(rejects),
+            close=close_val,
+            pct_change=today.pct_change,
+            amount=today_amt,
+            avg_amount_20d=avg_amount_20d,
+            r5=r5,
+            r10=r10,
+            stock_rs=stock_rs,
+            ma10=ma10,
+            prev_ma10=prev_ma10,
+            ma20=ma20,
+            prev_ma20=prev_ma20,
+            trend_passed=trend_passed,
+            up_day_avg_amount=up_avg,
+            down_day_avg_amount=down_avg,
+            up_down_amount_ratio=up_down_ratio,
+            volume_price_healthy=volume_price_healthy,
+            high_volume_bearish=high_volume_bearish,
+        )
+
+    diagnostics = {
+        "total_stocks": len(indexed),
+        "tradable_count": len(tradable_codes),
+        "liquidity_cutoff_20d_amount": liquidity_cutoff,
+        "excluded_counts": excluded_counts,
+        "layer1_passed_count": sum(1 for r in results.values() if r.passed),
+    }
+    return results, diagnostics
+
+
+def _build_lifecycles_for_group(
+    sectors: Sequence[SectorSeries],
+    benchmark: Sequence[BenchmarkDaily],
+    trading_days: Sequence[date],
+    *,
+    as_of: date,
+    history_days: int = 20,
+    confirmation_days: int = 2,
+) -> dict[str, SectorLifecycle]:
+    if not sectors or not benchmark:
+        return {}
+    calendar = list(trading_days)
+    end_idx = calendar.index(as_of)
+    # Require 23 days before scoring each lifecycle day; fall back to available days >= 11
+    start_idx = max(0, end_idx - history_days + 1)
+    target_days = calendar[start_idx: end_idx + 1]
+    per_sector_obs: dict[str, list[StageObservation]] = {s.sector_id: [] for s in sectors}
+    meta = {s.sector_id: (s.source, s.sector_type, s.sector_name) for s in sectors}
+
+    for day in target_days:
+        day_scores = score_hotspots(
+            sectors,
+            benchmark,
+            calendar,
+            as_of=day,
+            model_version="light_v1",
+        )
+        by_id = {sc.sector_id: sc for sc in day_scores}
+        for sid in per_sector_obs:
+            sc = by_id.get(sid)
+            if sc is None:
+                per_sector_obs[sid].append(StageObservation(day, "未知", data_available=False))
+            else:
+                per_sector_obs[sid].append(
+                    StageObservation(
+                        trade_date=day,
+                        raw_signal=sc.stage,
+                        raw_reasons=sc.stage_reasons,
+                        score=sc.total_score,
+                        current_rank=sc.current_rank,
+                        data_available=sc.current_rank is not None,
+                    )
+                )
+
+    result: dict[str, SectorLifecycle] = {}
+    for sid, obs in per_sector_obs.items():
+        source, sector_type, sector_name = meta[sid]
+        points = confirm_lifecycle(obs, confirmation_days=confirmation_days)
+        result[sid] = SectorLifecycle(
+            source=source,
+            sector_type=sector_type,
+            sector_id=sid,
+            sector_name=sector_name,
+            history=tuple(points),
+        )
+    return result
+
+
+def build_dual_sector_selection(
+    *,
+    trade_date: date,
+    trading_days: Sequence[date],
+    concept_series: Sequence[SectorSeries],
+    industry_series: Sequence[SectorSeries],
+    benchmark: Sequence[BenchmarkDaily],
+    concept_members: Mapping[str, Sequence[str]] | None = None,
+    industry_members: Mapping[str, Sequence[str]] | None = None,
+    stock_bars_by_code: Mapping[str, Sequence[StockDailyBar]] | None = None,
+    concept_breadth: Mapping[str, SectorBreadth] | None = None,
+    industry_breadth: Mapping[str, SectorBreadth] | None = None,
+    concept_lifecycles: Mapping[str, SectorLifecycle] | None = None,
+    industry_lifecycles: Mapping[str, SectorLifecycle] | None = None,
+    config: Config | None = None,
+    pit_status: str = "pit_exact",
+    known_at: datetime | None = None,
+    report_status: str = "close",
+    concept_model: ConceptModelVersion | None = None,
+    industry_model: IndustryModelVersion | None = None,
+    source: str = "tdx",
+) -> dict[str, Any]:
+    """Run the full M1+M2 dual-sector resonance & Layer-1 strong stock selection pipeline.
+
+    Strictly close-only: refuses to produce live candidate pools from intraday bars.
+    """
+    if report_status != "close":
+        raise ValueError("双板块共振选股仅支持盘后收盘口径（report_status='close'），盘中必须隔离")
+    cfg = config or Config()
+    calendar = sorted(set(trading_days))
+    if trade_date not in calendar:
+        raise ValueError(f"{trade_date.isoformat()} 不在给定交易日历中")
+
+    c_members = concept_members or {}
+    i_members = industry_members or {}
+    stocks_map = stock_bars_by_code or {}
+
+    # Compute M1 real breadth automatically when stock bars + PIT members are supplied
+    if concept_breadth is None and c_members and stocks_map:
+        c_breadth_list = compute_sector_breadth(
+            source,
+            "concept",
+            c_members,
+            stocks_map,
+            calendar,
+            as_of=trade_date,
+            pit_status=pit_status,
+        )
+        concept_breadth = {item.sector_id: item for item in c_breadth_list}
+    if industry_breadth is None and i_members and stocks_map:
+        i_breadth_list = compute_sector_breadth(
+            source,
+            "industry",
+            i_members,
+            stocks_map,
+            calendar,
+            as_of=trade_date,
+            pit_status=pit_status,
+        )
+        industry_breadth = {item.sector_id: item for item in i_breadth_list}
+
+    resolved_concept_model: ConceptModelVersion = concept_model or (
+        "concept_heat_v1" if concept_breadth else "concept_light_v1"
+    )
+    resolved_industry_model: IndustryModelVersion = industry_model or (
+        "industry_strength_v1" if industry_breadth else "industry_light_v1"
+    )
+
+    concept_scores = score_concept_heat(
+        concept_series,
+        benchmark,
+        calendar,
+        as_of=trade_date,
+        breadth_by_sector=concept_breadth,
+        model_version=resolved_concept_model,
+        breadth_coverage_threshold=cfg.breadth_coverage_threshold,
+        top_n=cfg.concept_top_n,
+        persistence_min_count=cfg.concept_persistence_min_count,
+        require_positive_r5_excess=cfg.concept_require_positive_r5_excess,
+        min_up_ratio=cfg.weight_distortion_min_up_ratio,
+        min_median_pct_change=cfg.weight_distortion_min_median_pct,
+        min_vol_up_ratio=cfg.weight_distortion_min_vol_up_ratio,
+    )
+    industry_scores = score_industry_strength(
+        industry_series,
+        benchmark,
+        calendar,
+        as_of=trade_date,
+        breadth_by_sector=industry_breadth,
+        model_version=resolved_industry_model,
+        breadth_coverage_threshold=cfg.breadth_coverage_threshold,
+        top_ratio=cfg.industry_top_ratio,
+        min_up_ratio=cfg.weight_distortion_min_up_ratio,
+        min_median_pct_change=cfg.weight_distortion_min_median_pct,
+        min_vol_up_ratio=cfg.weight_distortion_min_vol_up_ratio,
+    )
+
+    concept_series_by_id = {s.sector_id: s for s in concept_series}
+    clustering = cluster_concepts(
+        concept_scores,
+        c_members,
+        series_by_id=concept_series_by_id,
+        trading_days=calendar,
+        as_of=trade_date,
+        cluster_threshold=cfg.jaccard_cluster_threshold,
+        linked_threshold=cfg.jaccard_linked_threshold,
+        corr_window=cfg.cluster_corr_window_days,
+    )
+
+    # Lifecycle stages (reusing existing lifecycle.py state machine)
+    if concept_lifecycles is None:
+        concept_lifecycles = _build_lifecycles_for_group(
+            concept_series,
+            benchmark,
+            calendar,
+            as_of=trade_date,
+            history_days=cfg.lifecycle_history_days,
+            confirmation_days=cfg.lifecycle_confirmation_days,
+        )
+    if industry_lifecycles is None:
+        industry_lifecycles = _build_lifecycles_for_group(
+            industry_series,
+            benchmark,
+            calendar,
+            as_of=trade_date,
+            history_days=cfg.lifecycle_history_days,
+            confirmation_days=cfg.lifecycle_confirmation_days,
+        )
+
+    resonance: ResonanceResult = evaluate_dual_resonance(
+        trade_date=trade_date,
+        concept_scores=concept_scores,
+        clustering=clustering,
+        industry_scores=industry_scores,
+        concept_members_by_sector=c_members,
+        industry_members_by_sector=i_members,
+        concept_lifecycles=concept_lifecycles,
+        industry_lifecycles=industry_lifecycles,
+        concept_series_by_id=concept_series_by_id,
+        trading_days=calendar,
+        concept_top_n=cfg.concept_top_n,
+        concept_weight=cfg.composite_concept_weight,
+        industry_weight=cfg.composite_industry_weight,
+        pit_status=pit_status,
+    )
+
+    stock_screens: dict[str, StockScreenResult] = {}
+    stock_diagnostics: dict[str, Any] = {
+        "total_stocks": 0,
+        "tradable_count": 0,
+        "liquidity_cutoff_20d_amount": None,
+        "excluded_counts": {},
+        "layer1_passed_count": 0,
+    }
+    if stocks_map:
+        stock_screens, stock_diagnostics = screen_strong_stocks(
+            stocks_map,
+            calendar,
+            as_of=trade_date,
+            rs_min_percentile=cfg.stock_rs_min_percentile,
+            min_listing_bars=cfg.stock_min_listing_bars,
+            min_liquidity_quantile=cfg.stock_min_liquidity_quantile,
+            amount_window_days=cfg.stock_amount_window_days,
+            climax_vol_ratio=cfg.stock_climax_vol_ratio,
+            climax_drop_pct=cfg.stock_climax_drop_pct,
+        )
+
+    # Assemble ranked Layer-1 candidate observation pool from Quadrant I (dual_resonance)
+    candidate_rows: list[dict[str, Any]] = []
+    resonance_pool_rows: list[tuple[StockResonance, StockScreenResult]] = []
+    for code, res in resonance.stocks.items():
+        if res.quadrant != "dual_resonance":
+            continue
+        if res.lifecycle_window in AVOID_WINDOWS:
+            continue
+        scr = stock_screens.get(code)
+        if scr is None or not scr.passed:
+            continue
+        resonance_pool_rows.append((res, scr))
+
+    resonance_pool_rows.sort(
+        key=lambda pair: (
+            WINDOW_PRIORITY.get(pair[0].lifecycle_window, 9),
+            pair[0].composite_score is None,
+            -(pair[0].composite_score if pair[0].composite_score is not None else -1e9),
+            -(pair[1].stock_rs if pair[1].stock_rs is not None else -1e9),
+            pair[0].stock_code,
+        )
+    )
+
+    for rank_idx, (res, scr) in enumerate(resonance_pool_rows[: cfg.stock_max_candidates], 1):
+        candidate_rows.append({
+            "rank": rank_idx,
+            "stock_code": res.stock_code,
+            "stock_name": scr.stock_name,
+            "quadrant": res.quadrant,
+            "quadrant_label": res.quadrant_label,
+            "composite_score": round(res.composite_score, 2) if res.composite_score is not None else None,
+            "concept_score": round(res.concept_score, 2) if res.concept_score is not None else None,
+            "industry_score": round(res.industry_score, 2) if res.industry_score is not None else None,
+            "cluster_id": res.cluster_id,
+            "cluster_rank": res.cluster_rank,
+            "cluster_name": res.cluster_name,
+            "matched_concept_names": list(res.matched_concept_names),
+            "linked_concept_names": list(res.linked_concept_names),
+            "industry_id": res.industry_id,
+            "industry_name": res.industry_name,
+            "industry_rank": res.industry_rank,
+            "concept_stage": res.concept_stage,
+            "industry_stage": res.industry_stage,
+            "lifecycle_window": res.lifecycle_window,
+            "lifecycle_window_label": res.lifecycle_window_label,
+            "lifecycle_notes": list(res.lifecycle_notes),
+            "close": scr.close,
+            "pct_change": scr.pct_change,
+            "r5": scr.r5,
+            "r10": scr.r10,
+            "stock_rs": round(scr.stock_rs, 2) if scr.stock_rs is not None else None,
+            "ma10": round(scr.ma10, 4) if scr.ma10 is not None else None,
+            "ma20": round(scr.ma20, 4) if scr.ma20 is not None else None,
+            "up_down_amount_ratio": (
+                round(scr.up_down_amount_ratio, 3)
+                if scr.up_down_amount_ratio is not None
+                else None
+            ),
+            "pit_status": res.pit_status,
+        })
+
+    # Attach lifecycle stage onto top concept clusters for reporting
+    top_clusters_out: list[dict[str, Any]] = []
+    for cl in clustering.clusters[: cfg.concept_top_n]:
+        lc = concept_lifecycles.get(cl.representative_id)
+        stage = lc.latest.confirmed_stage if lc and lc.latest else "未知"
+        item = cl.to_dict()
+        item["confirmed_stage"] = stage
+        top_clusters_out.append(item)
+
+    industry_leaders_out: list[dict[str, Any]] = []
+    for ind in industry_scores:
+        if not ind.in_top_pool:
+            continue
+        lc = industry_lifecycles.get(ind.sector_id)
+        stage = lc.latest.confirmed_stage if lc and lc.latest else "未知"
+        item = ind.to_dict()
+        item["confirmed_stage"] = stage
+        industry_leaders_out.append(item)
+
+    distorted_sectors = [
+        {
+            "sector_type": sc.sector_type,
+            "sector_id": sc.sector_id,
+            "sector_name": sc.sector_name,
+            "rank": sc.rank,
+            "total_score": sc.total_score,
+            "up_ratio": sc.up_ratio,
+            "median_pct_change": sc.median_pct_change,
+            "vol_up_ratio": sc.vol_up_ratio,
+            "distortion_reasons": list(sc.distortion_reasons),
+        }
+        for sc in (*concept_scores, *industry_scores)
+        if sc.weight_distorted is True
+    ]
+
+    effective_known_at = known_at.astimezone(SHANGHAI).isoformat() if known_at else None
+    replay_warning = (
+        "当前使用历史静态成分股回放（static_members_replay），存在成分股前视偏差，仅限研究观察，不得作为策略有效证据。"
+        if pit_status == "static_members_replay"
+        else None
+    )
+
+    return {
+        "schema_version": 1,
+        "trade_date": trade_date.isoformat(),
+        "known_at": effective_known_at,
+        "report_status": "close",
+        "pit_status": pit_status,
+        "replay_warning": replay_warning,
+        "research_status": "研究观察",
+        "research_note": (
+            "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
+            "未经 M3 独立留出期 V0–V5 消融回测验证前，维持研究观察标签；"
+            "本列表仅做选股范围过滤，不构成买卖建议。"
+        ),
+        "models": {
+            "concept_model": resolved_concept_model,
+            "industry_model": resolved_industry_model,
+        },
+        "parameters": cfg.selection_parameters(),
+        "clustering": {
+            "status": clustering.status,
+            "cluster_threshold": clustering.cluster_threshold,
+            "linked_threshold": clustering.linked_threshold,
+            "cluster_count": len(clustering.clusters),
+            "note": clustering.note,
+        },
+        "resonance_summary": resonance.to_dict(),
+        "stock_screen_diagnostics": stock_diagnostics,
+        "summary": {
+            "concept_scored_count": sum(sc.total_score is not None for sc in concept_scores),
+            "industry_scored_count": sum(sc.total_score is not None for sc in industry_scores),
+            "dedup_cluster_count": len(clustering.clusters),
+            "industry_leader_count": len(industry_leaders_out),
+            "weight_distorted_count": len(distorted_sectors),
+            "dual_resonance_stock_count": resonance.quadrant_counts.get("dual_resonance", 0),
+            "candidate_stock_count": len(candidate_rows),
+            "quadrant_labels": dict(QUADRANT_LABELS),
+        },
+        "concept_clusters": top_clusters_out,
+        "industry_leaders": industry_leaders_out,
+        "weight_distorted_sectors": distorted_sectors,
+        "candidate_stocks": candidate_rows,
+    }

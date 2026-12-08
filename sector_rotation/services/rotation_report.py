@@ -492,6 +492,126 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
     return header_html + model_switch_html + tables_html + "</div>"
 
 
+def _render_selection_section(
+    selection: Mapping[str, Any],
+    *,
+    report_status: str,
+) -> str:
+    """Render compact single-table dual-sector resonance & strong stock observation pool."""
+    if selection.get("report_status") != "close":
+        return (
+            '<section class="hotspots-block">'
+            '<div class="warn-box"><b>选股观察池已隔离</b>仅展示盘后已确认收盘数据，拒绝使用未收盘盘中数据计算选股池。</div>'
+            "</section>"
+        )
+
+    summary = selection.get("summary") or {}
+    models = selection.get("models") or {}
+    res_summary = selection.get("resonance_summary") or {}
+    q_counts = res_summary.get("quadrant_counts") or {}
+    pit_status = str(selection.get("pit_status") or "unknown")
+    trade_date = str(selection.get("trade_date") or "无")
+    candidates = list(selection.get("candidate_stocks") or [])
+    distorted = list(selection.get("weight_distorted_sectors") or [])
+    clusters = list(selection.get("concept_clusters") or [])
+
+    warnings = []
+    if report_status == "intraday":
+        warnings.append(
+            f'<div class="notice"><b>盘中隔离提示</b>以下双板块共振选股池严格保持最近收盘基准日（{escape(trade_date)}）结果，盘中不重算。</div>'
+        )
+    if pit_status == "static_members_replay" or selection.get("replay_warning"):
+        warnings.append(
+            f'<div class="warn-box"><b>静态成分股回放警告（static_members_replay）</b>'
+            f'{escape(str(selection.get("replay_warning") or "历史日期缺失当日成分股快照，存在前视偏差，仅作研究观察。"))}</div>'
+        )
+
+    summary_items = [
+        f'<span><b>收盘基准</b> {escape(trade_date)}</span>',
+        f'<span><b>PIT口径</b> {escape(pit_status)}</span>',
+        f'<span><b>模型</b> {escape(str(models.get("concept_model", "—")))} / {escape(str(models.get("industry_model", "—")))}</span>',
+        f'<span><b>去重概念簇</b> {summary.get("dedup_cluster_count", 0)}</span>',
+        f'<span><b>双板块共振股</b> {q_counts.get("dual_resonance", 0)}</span>',
+        f'<span><b>强势观察池</b> {len(candidates)}</span>',
+        f'<span>{escape(str(selection.get("research_status", "研究观察")))}</span>',
+    ]
+
+    detail_lines = [
+        f'<li><b>四象限分布：</b>双板块共振 {q_counts.get("dual_resonance", 0)} · '
+        f'纯题材驱动 {q_counts.get("concept_only", 0)} · '
+        f'行业独立走强 {q_counts.get("industry_only", 0)} · '
+        f'双弱无主线 {q_counts.get("both_weak", 0)}。</li>',
+        f'<li><b>权重失真剔除：</b>共 {len(distorted)} 个板块'
+        + (
+            "（" + "；".join(
+                f"{escape(str(d['sector_name']))}:{'、'.join(d.get('distortion_reasons') or [])}"
+                for d in distorted[:6]
+            ) + "）"
+            if distorted
+            else "（无）"
+        )
+        + "。</li>",
+        f'<li><b>去重热点簇 Top5：</b>'
+        + (
+            "；".join(
+                f"{escape(str(cl['representative_name']))}({cl.get('member_concept_count', 1)}概念/{escape(str(cl.get('confirmed_stage', '未知')))})"
+                for cl in clusters[:5]
+            )
+            if clusters
+            else "无"
+        )
+        + "。</li>",
+        f'<li><b>研究声明：</b>{escape(str(selection.get("research_note") or "研究观察，不构成投资建议。"))}</li>',
+    ]
+
+    if not candidates:
+        body_html = '<tr><td colspan="8" class="empty-note">当前无同时满足双板块共振、非规避阶段与个股量价强度的候选股。</td></tr>'
+    else:
+        rows_html = []
+        for idx, row in enumerate(candidates, 1):
+            linked = row.get("linked_concept_names") or []
+            linked_txt = f"关联：{'、'.join(linked[:3])}" if linked else "独立热点簇"
+            c_stage = str(row.get("concept_stage", "未知"))
+            i_stage = str(row.get("industry_stage", "未知"))
+            win_label = str(row.get("lifecycle_window_label", "—"))
+            ratio = row.get("up_down_amount_ratio")
+            ratio_txt = f"涨跌额比 {ratio:.2f}x" if ratio is not None else "纯上涨放量"
+            rows_html.append(
+                "<tr>"
+                f"<td>{idx}</td>"
+                f'<td class="left"><b>{escape(str(row.get("stock_name", row["stock_code"])))}</b>'
+                f'<small class="sub">{escape(str(row["stock_code"]))}</small></td>'
+                f'<td><div class="cell-stack"><b>{_fmt_num(row.get("composite_score"), 1)}</b>'
+                f'<small class="sub">概{_fmt_num(row.get("concept_score"), 1)} / 行{_fmt_num(row.get("industry_score"), 1)}</small></div></td>'
+                f'<td class="left"><div class="cell-stack"><b>{escape(str(row.get("cluster_name") or "—"))}</b>'
+                f'<small class="sub">{escape(linked_txt)}</small></div></td>'
+                f'<td><div class="cell-stack"><span>{escape(str(row.get("industry_name") or "—"))}</span>'
+                f'<small class="sub">行业#{row.get("industry_rank") or "—"}</small></div></td>'
+                f'<td><div class="cell-stack"><span class="badge {_stage_badge_class(c_stage)}">{escape(win_label)}</span>'
+                f'<small class="sub">概:{escape(c_stage)} · 行:{escape(i_stage)}</small></div></td>'
+                f'<td><div class="cell-stack"><b>RS {_fmt_num(row.get("stock_rs"), 1)}</b>'
+                f'<small class="sub">{_fmt_pct_span(row.get("r5"))} / {_fmt_pct_span(row.get("r10"))}</small></div></td>'
+                f'<td><div class="cell-stack"><span>{_fmt_pct_span(row.get("pct_change"))}</span>'
+                f'<small class="sub">{escape(ratio_txt)}</small></div></td>'
+                "</tr>"
+            )
+        body_html = "".join(rows_html)
+
+    return (
+        '<section class="hotspots-block" id="dual-sector-selection">'
+        '<div class="hs-head"><h2>双板块共振簇 &amp; 强势候选股观察池（研究观察）</h2></div>'
+        f'{"".join(warnings)}'
+        f'<div class="hs-summary">{"".join(summary_items)}'
+        f'<details class="hs-details"><summary>四象限、权重失真与去重簇明细</summary>'
+        f'<ul>{"".join(detail_lines)}</ul></details></div>'
+        '<div class="table-wrap"><table class="hs-table"><thead><tr>'
+        "<th>#</th><th>个股</th><th>综合板块分</th><th>所属热点簇 / 关联概念</th>"
+        "<th>共振行业</th><th>共振窗口与阶段</th><th>个股RS / 5·10日</th><th>当日 / 量价健康</th>"
+        f"</tr></thead><tbody>{body_html}</tbody></table></div>"
+        "</section>"
+    )
+
+
 def render_report(
     target_dates: list[date],
     rankings: dict[str, dict[date, list[dict]]],
@@ -503,6 +623,7 @@ def render_report(
     collection_started_at: datetime | None = None,
     collection_finished_at: datetime | None = None,
     hotspots: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
 ) -> str:
     if report_status not in {"close", "intraday"}:
         raise ValueError("report_status 必须为 close 或 intraday")
@@ -561,6 +682,12 @@ def render_report(
             f'</table></div>{hotspot_section}</section>'
         )
 
+    selection_section = (
+        _render_selection_section(selection, report_status=report_status)
+        if selection is not None
+        else ""
+    )
+
     hotspot_footer = ""
     if hotspots:
         fp = str(hotspots.get("catalog_fingerprint") or "")[:12]
@@ -612,6 +739,7 @@ footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:700
 <div class="notice"><b>实验数据提示</b>本报告来自 easy_tdx 隔离探测数据，未写入正式数据库。目录是采集时的当前目录，并非历史点时目录；板块 ID 长期稳定性、日线收盘最终性及独立行情一致性尚未通过正式验收。{"最新日期为采集时的盘中值，不是收盘价。" if report_status == "intraday" else ""}报告仅用于观察轮动，不构成投资建议。</div>
 <div class="tabs"><button class="active" data-target="GN">概念板块</button><button data-target="HY">行业板块</button></div>
 {"".join(sections)}
+{selection_section}
 <footer>报告状态：{status_label} · 生成时间：{format_time(generated_at)}{" · " + collection_note if collection_note else ""} · {escape(source_note)}{hotspot_footer}</footer>
 </main><script>
 document.querySelectorAll('.tabs button[data-target]').forEach(b=>b.addEventListener('click',()=>{{
@@ -655,6 +783,8 @@ def generate_report(
     collection_finished_at: datetime | None = None,
     hotspots: dict[str, Any] | None = None,
     hotspots_output: Path | None = None,
+    selection: dict[str, Any] | None = None,
+    selection_output: Path | None = None,
 ) -> Path:
     dates, rankings, coverage = load_rankings(
         raw_dir, trading_days, as_of=as_of, include_as_of=include_as_of,
@@ -666,6 +796,7 @@ def generate_report(
         collection_started_at=collection_started_at,
         collection_finished_at=collection_finished_at,
         hotspots=hotspots,
+        selection=selection,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html, encoding="utf-8")
@@ -673,6 +804,12 @@ def generate_report(
         hotspots_output.parent.mkdir(parents=True, exist_ok=True)
         hotspots_output.write_text(
             json.dumps(hotspots, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    if selection is not None and selection_output is not None:
+        selection_output.parent.mkdir(parents=True, exist_ok=True)
+        selection_output.write_text(
+            json.dumps(selection, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     return output
