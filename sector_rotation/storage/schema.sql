@@ -6,6 +6,15 @@ CREATE TABLE IF NOT EXISTS sector_snapshot (source VARCHAR, sector_type VARCHAR,
 CREATE TABLE IF NOT EXISTS snapshot_batch (batch_id VARCHAR PRIMARY KEY, source VARCHAR, sector_type VARCHAR, trade_date DATE, started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, expected_count INTEGER, valid_count INTEGER, failed_count INTEGER, status VARCHAR, error_summary VARCHAR);
 CREATE INDEX IF NOT EXISTS sector_snapshot_batch_idx ON sector_snapshot(source, sector_type, batch_id);
 CREATE TABLE IF NOT EXISTS sector_members (source VARCHAR, sector_type VARCHAR, sector_id VARCHAR, stock_code VARCHAR, observed_at TIMESTAMPTZ, PRIMARY KEY(source, sector_type, sector_id, stock_code, observed_at));
+ALTER TABLE sector_members ADD COLUMN IF NOT EXISTS trade_date DATE;
+ALTER TABLE sector_members ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ;
+ALTER TABLE sector_members ADD COLUMN IF NOT EXISTS stock_name VARCHAR;
+ALTER TABLE sector_members ADD COLUMN IF NOT EXISTS market INTEGER;
+ALTER TABLE sector_members ADD COLUMN IF NOT EXISTS pit_status VARCHAR;
+CREATE INDEX IF NOT EXISTS sector_members_pit_idx ON sector_members(source, sector_type, trade_date, sector_id);
+CREATE TABLE IF NOT EXISTS stock_daily (source VARCHAR NOT NULL, stock_code VARCHAR NOT NULL, trade_date DATE NOT NULL, stock_name VARCHAR, market INTEGER, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, pre_close DOUBLE, pct_change DOUBLE, volume DOUBLE, amount DOUBLE, is_st BOOLEAN, is_suspended BOOLEAN, is_limit_up BOOLEAN, is_limit_down BOOLEAN, list_date DATE, fetched_at TIMESTAMPTZ NOT NULL, available_at TIMESTAMPTZ, status VARCHAR NOT NULL, PRIMARY KEY(source, stock_code, trade_date));
+CREATE INDEX IF NOT EXISTS stock_daily_date_idx ON stock_daily(source, trade_date, stock_code);
+CREATE TABLE IF NOT EXISTS sector_breadth_daily (source VARCHAR NOT NULL, sector_type VARCHAR NOT NULL, sector_id VARCHAR NOT NULL, trade_date DATE NOT NULL, member_count INTEGER, valid_member_count INTEGER, breadth_coverage DOUBLE, up_ratio DOUBLE, limit_up_ratio DOUBLE, median_pct_change DOUBLE, vol_up_ratio DOUBLE, above_ma20_up_ratio DOUBLE, available_at TIMESTAMPTZ, pit_status VARCHAR, PRIMARY KEY(source, sector_type, sector_id, trade_date));
 CREATE TABLE IF NOT EXISTS sector_heat_daily (source VARCHAR, sector_type VARCHAR, sector_id VARCHAR, trade_date DATE, model_version VARCHAR, score DOUBLE, rs_score DOUBLE, persistence_score DOUBLE, amount_score DOUBLE, trend_score DOUBLE, breadth_score DOUBLE, stage VARCHAR, available_at TIMESTAMPTZ, raw_factors JSON, stage_evidence JSON, data_status VARCHAR, PRIMARY KEY(source, sector_type, sector_id, trade_date, model_version));
 ALTER TABLE sector_heat_daily ADD COLUMN IF NOT EXISTS raw_factors JSON;
 ALTER TABLE sector_heat_daily ADD COLUMN IF NOT EXISTS stage_evidence JSON;

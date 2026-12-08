@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'select'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -37,6 +37,22 @@ def main(argv=None):
             p.add_argument('--model', choices=['full_v1','light_v1'], default='full_v1')
             p.add_argument('--known-at', type=datetime.fromisoformat, default=datetime.now(SHANGHAI))
             p.add_argument('--top', type=int, default=20)
+        if command == 'members-sync':
+            p.add_argument('--date', type=date.fromisoformat, default=datetime.now(SHANGHAI).date(), help='收盘交易日（YYYY-MM-DD）')
+            p.add_argument('--calendar', type=Path, help='可选；含 trade_date 列的交易日 CSV，省略则使用在线交易日历')
+            p.add_argument('--bars', type=int, default=80, help='个股日线拉取根数（默认 80，满足≥60日次新与20日均线）')
+            p.add_argument('--raw-dir', type=Path, help='可选；保存当日点时成分股原始 JSON 快照目录')
+            p.add_argument('--max-sectors', type=int, help='可选；仅调试用，限制每类采集板块数量')
+            p.add_argument('--allow-intraday-probe', action='store_true', help='仅调试用，允许 16:00 前探测采集')
+        if command == 'select':
+            p.add_argument('--end', type=date.fromisoformat, default=datetime.now(SHANGHAI).date())
+            p.add_argument('--calendar', type=Path, required=True, help='含 trade_date 列的交易日 CSV')
+            p.add_argument('--benchmark', type=Path, required=True, help='含 trade_date,close,available_at 列的基准 CSV')
+            p.add_argument('--benchmark-name', default='configured_benchmark')
+            p.add_argument('--known-at', type=datetime.fromisoformat, default=datetime.now(SHANGHAI))
+            p.add_argument('--allow-static-members-replay', action='store_true', help='显式允许历史缺快照时使用静态成分股回放（强制标注 static_members_replay）')
+            p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
+            p.add_argument('--top', type=int, default=20)
     args = parser.parse_args(argv)
     if args.command == 'probe':
         from .providers.probe import probe
@@ -56,9 +72,9 @@ def main(argv=None):
         except UnsupportedCapability as exc:
             raise SystemExit(str(exc)) from exc
     cfg = Config(); cfg.prepare()
-    if args.command in ('rank', 'heat') and not Path(cfg.db_path).exists():
+    if args.command in ('rank', 'heat', 'select') and not Path(cfg.db_path).exists():
         raise SystemExit('数据库不存在，请先同步数据')
-    repo = SectorRepository(cfg.db_path, read_only=args.command == 'rank')
+    repo = SectorRepository(cfg.db_path, read_only=args.command in ('rank', 'select'))
     try:
         if args.command == 'rank':
             if args.top < 1: parser.error('top 必须为正数')
@@ -67,6 +83,10 @@ def main(argv=None):
             print(repo.rank(args.source,args.type,dates[0],dates[-1],args.top).to_string(index=False))
         elif args.command == 'heat':
             _run_heat(repo, args, cfg, parser)
+        elif args.command == 'members-sync':
+            _run_members_sync(repo, args)
+        elif args.command == 'select':
+            _run_select(repo, args, cfg, parser)
         elif args.command == 'sync':
             calendar = trading_dates()
             dates = selected_dates(calendar, args.end, args.days, args.start)
@@ -261,5 +281,183 @@ def _run_heat(repo, args, cfg, parser):
         })
     repo.upsert_heat_scores(rows)
     print(repo.heat_scores(args.source, args.type, args.end, args.model, args.top).to_string(index=False))
+
+
+def _load_calendar_csv(path):
+    calendar_rows = _csv_rows(path)
+    if not calendar_rows or 'trade_date' not in calendar_rows[0]:
+        raise SystemExit('交易日历 CSV 必须包含 trade_date 列')
+    calendar_values = [date.fromisoformat(row['trade_date']) for row in calendar_rows]
+    if len(calendar_values) != len(set(calendar_values)):
+        raise SystemExit('交易日历存在重复日期')
+    return sorted(calendar_values)
+
+
+def _run_members_sync(repo, args):
+    from .services.members_sync import sync_members_and_stocks
+
+    calendar = _load_calendar_csv(args.calendar) if args.calendar else trading_dates()
+    try:
+        result = sync_members_and_stocks(
+            repo,
+            trade_date=args.date,
+            trading_days=calendar,
+            source=args.source,
+            bars=args.bars,
+            raw_snapshot_dir=args.raw_dir,
+            allow_intraday_probe=args.allow_intraday_probe,
+            max_sectors=args.max_sectors,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get('failures'):
+        raise SystemExit(1)
+
+
+def _df_to_sector_series(frame, source, sector_type):
+    from .services.scoring import SectorDaily, SectorSeries
+
+    series = []
+    if frame.empty:
+        return series
+    for sector_id, sub in frame.groupby('sector_id', sort=True):
+        sub = sub.sort_values('trade_date')
+        name = str(sub.iloc[-1]['sector_name'])
+        bars = [
+            SectorDaily(
+                row.trade_date.date() if hasattr(row.trade_date, 'date') else row.trade_date,
+                _optional_float(row.close),
+                _optional_float(row.amount),
+                _optional_float(row.pct_change),
+            )
+            for row in sub.itertuples()
+        ]
+        series.append(SectorSeries(source, sector_type, str(sector_id), name, tuple(bars)))
+    return series
+
+
+def _df_to_members_map(frame):
+    mapping = {}
+    if frame.empty:
+        return mapping
+    for row in frame.itertuples():
+        mapping.setdefault(str(row.sector_id), []).append(str(row.stock_code))
+    return mapping
+
+
+def _df_to_stock_bars(frame):
+    from .services.breadth import StockDailyBar
+
+    mapping = {}
+    if frame.empty:
+        return mapping
+    for row in frame.itertuples():
+        day = row.trade_date.date() if hasattr(row.trade_date, 'date') else row.trade_date
+        list_dt = getattr(row, 'list_date', None)
+        if list_dt is not None and hasattr(list_dt, 'date'):
+            list_dt = list_dt.date()
+        elif str(list_dt) in ('None', 'NaT', 'nan', ''):
+            list_dt = None
+        bar = StockDailyBar(
+            stock_code=str(row.stock_code),
+            trade_date=day,
+            open=_optional_float(row.open),
+            high=_optional_float(row.high),
+            low=_optional_float(row.low),
+            close=_optional_float(row.close),
+            pre_close=_optional_float(row.pre_close),
+            volume=_optional_float(row.volume),
+            amount=_optional_float(row.amount),
+            pct_change=_optional_float(row.pct_change),
+            stock_name=None if str(row.stock_name) in ('None', 'nan') else str(row.stock_name),
+            market=None if row.market is None or row.market != row.market else int(row.market),
+            is_st=None if row.is_st is None or row.is_st != row.is_st else bool(row.is_st),
+            is_suspended=None if row.is_suspended is None or row.is_suspended != row.is_suspended else bool(row.is_suspended),
+            is_limit_up=None if row.is_limit_up is None or row.is_limit_up != row.is_limit_up else bool(row.is_limit_up),
+            is_limit_down=None if row.is_limit_down is None or row.is_limit_down != row.is_limit_down else bool(row.is_limit_down),
+            list_date=list_dt,
+        )
+        mapping.setdefault(str(row.stock_code), []).append(bar)
+    return mapping
+
+
+def _run_select(repo, args, cfg, parser):
+    from .services.scoring import BenchmarkDaily
+    from .services.stock_selector import build_dual_sector_selection
+
+    if args.top < 1:
+        parser.error('top 必须为正数')
+    known_at = _aware_datetime(args.known_at, 'known-at')
+    if known_at > datetime.now(SHANGHAI):
+        raise SystemExit('known-at 不能晚于当前时间')
+    if not is_final_date(args.end, known_at):
+        raise SystemExit('end 在 known-at 时尚未收盘')
+
+    calendar = _load_calendar_csv(args.calendar)
+    if args.end not in calendar:
+        raise SystemExit('end 不在给定交易日历中')
+    end_idx = calendar.index(args.end)
+    if end_idx < 22:
+        raise SystemExit('双板块选股至少需要截至 end 的 23 个交易日')
+    sector_window = calendar[max(0, end_idx - 44):end_idx + 1]
+    stock_window = calendar[max(0, end_idx - max(cfg.stock_min_listing_bars, 65)):end_idx + 1]
+
+    concept_df = repo.scoring_history(args.source, 'concept', sector_window, as_of=known_at)
+    industry_df = repo.scoring_history(args.source, 'industry', sector_window, as_of=known_at)
+    if concept_df.empty or industry_df.empty:
+        raise SystemExit('缺少概念或行业收盘日线数据，请先同步')
+
+    c_members_df, c_pit = repo.sector_members_on_date(
+        args.source, 'concept', args.end, as_of=known_at,
+        allow_static_members_replay=args.allow_static_members_replay,
+    )
+    i_members_df, i_pit = repo.sector_members_on_date(
+        args.source, 'industry', args.end, as_of=known_at,
+        allow_static_members_replay=args.allow_static_members_replay,
+    )
+    if c_pit == 'missing_pit_members' or i_pit == 'missing_pit_members':
+        raise SystemExit(
+            f'{args.end.isoformat()} 缺少点时板块成分股快照（严禁静默使用当前成分股回填）；'
+            '请先执行 members-sync，或显式传入 --allow-static-members-replay 进行研究回放'
+        )
+    pit_status = 'static_members_replay' if 'static_members_replay' in (c_pit, i_pit) else 'pit_exact'
+
+    benchmark_rows = _csv_rows(args.benchmark)
+    required = {'trade_date', 'close', 'available_at'}
+    if not benchmark_rows or not required.issubset(benchmark_rows[0]):
+        raise SystemExit('基准 CSV 必须包含 trade_date,close,available_at 列')
+    benchmark = []
+    seen_bench = set()
+    for row in benchmark_rows:
+        day = date.fromisoformat(row['trade_date'])
+        if day in seen_bench:
+            raise SystemExit(f'基准 CSV 存在重复日期: {day}')
+        seen_bench.add(day)
+        if _aware_datetime(row['available_at'], 'benchmark.available_at') <= known_at and day <= args.end:
+            benchmark.append(BenchmarkDaily(day, _optional_float(row['close'])))
+
+    stock_df = repo.stock_daily_history(args.source, stock_window, as_of=known_at)
+    payload = build_dual_sector_selection(
+        trade_date=args.end,
+        trading_days=calendar[:end_idx + 1],
+        concept_series=_df_to_sector_series(concept_df, args.source, 'concept'),
+        industry_series=_df_to_sector_series(industry_df, args.source, 'industry'),
+        benchmark=sorted(benchmark, key=lambda item: item.trade_date),
+        concept_members=_df_to_members_map(c_members_df),
+        industry_members=_df_to_members_map(i_members_df),
+        stock_bars_by_code=_df_to_stock_bars(stock_df),
+        config=cfg,
+        pit_status=pit_status,
+        known_at=known_at,
+        report_status='close',
+        source=args.source,
+    )
+    payload['candidate_stocks'] = payload['candidate_stocks'][:args.top]
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding='utf-8')
+    print(text)
 
 if __name__ == '__main__': main()

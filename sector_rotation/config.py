@@ -28,6 +28,26 @@ class Config:
     lifecycle_confirmation_days: int = int(os.getenv('SECTOR_LIFECYCLE_CONFIRM_DAYS', '2'))
     lifecycle_history_days: int = int(os.getenv('SECTOR_LIFECYCLE_HISTORY_DAYS', '20'))
     validation_min_samples: int = int(os.getenv('SECTOR_VALIDATION_MIN_SAMPLES', '20'))
+    # M1/M2 dual-sector resonance & strong stock selection defaults (V1 unverified)
+    weight_distortion_min_up_ratio: float = float(os.getenv('SECTOR_MIN_UP_RATIO', '0.50'))
+    weight_distortion_min_median_pct: float = float(os.getenv('SECTOR_MIN_MEDIAN_PCT', '0.0'))
+    weight_distortion_min_vol_up_ratio: float = float(os.getenv('SECTOR_MIN_VOL_UP_RATIO', '0.25'))
+    concept_top_n: int = int(os.getenv('SECTOR_CONCEPT_TOP_N', '20'))
+    industry_top_ratio: float = float(os.getenv('SECTOR_INDUSTRY_TOP_RATIO', '0.30'))
+    concept_persistence_min_count: int = int(os.getenv('SECTOR_CONCEPT_MIN_PERSISTENCE', '2'))
+    concept_require_positive_r5_excess: bool = _env_bool('SECTOR_CONCEPT_POSITIVE_R5_EXCESS', True)
+    composite_concept_weight: float = float(os.getenv('SECTOR_COMPOSITE_CONCEPT_WEIGHT', '0.60'))
+    composite_industry_weight: float = float(os.getenv('SECTOR_COMPOSITE_INDUSTRY_WEIGHT', '0.40'))
+    jaccard_cluster_threshold: float = float(os.getenv('SECTOR_JACCARD_CLUSTER_THRESHOLD', '0.60'))
+    jaccard_linked_threshold: float = float(os.getenv('SECTOR_JACCARD_LINKED_THRESHOLD', '0.30'))
+    cluster_corr_window_days: int = int(os.getenv('SECTOR_CLUSTER_CORR_WINDOW', '20'))
+    stock_rs_min_percentile: float = float(os.getenv('STOCK_RS_MIN_PERCENTILE', '80.0'))
+    stock_min_listing_bars: int = int(os.getenv('STOCK_MIN_LISTING_BARS', '60'))
+    stock_min_liquidity_quantile: float = float(os.getenv('STOCK_MIN_LIQUIDITY_QUANTILE', '0.20'))
+    stock_amount_window_days: int = int(os.getenv('STOCK_AMOUNT_WINDOW_DAYS', '10'))
+    stock_climax_vol_ratio: float = float(os.getenv('STOCK_CLIMAX_VOL_RATIO', '2.0'))
+    stock_climax_drop_pct: float = float(os.getenv('STOCK_CLIMAX_DROP_PCT', '-0.05'))
+    stock_max_candidates: int = int(os.getenv('STOCK_MAX_CANDIDATES', '50'))
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -44,5 +64,30 @@ class Config:
             "lifecycle_confirmation_days": self.lifecycle_confirmation_days,
             "lifecycle_history_days": self.lifecycle_history_days,
             "validation_min_samples": self.validation_min_samples,
+            "defaults_status": "research_unverified_defaults",
+        }
+
+    def selection_parameters(self) -> dict:
+        return {
+            "breadth_coverage_threshold": self.breadth_coverage_threshold,
+            "weight_distortion_min_up_ratio": self.weight_distortion_min_up_ratio,
+            "weight_distortion_min_median_pct": self.weight_distortion_min_median_pct,
+            "weight_distortion_min_vol_up_ratio": self.weight_distortion_min_vol_up_ratio,
+            "concept_top_n": self.concept_top_n,
+            "industry_top_ratio": self.industry_top_ratio,
+            "concept_persistence_min_count": self.concept_persistence_min_count,
+            "concept_require_positive_r5_excess": self.concept_require_positive_r5_excess,
+            "composite_concept_weight": self.composite_concept_weight,
+            "composite_industry_weight": self.composite_industry_weight,
+            "jaccard_cluster_threshold": self.jaccard_cluster_threshold,
+            "jaccard_linked_threshold": self.jaccard_linked_threshold,
+            "cluster_corr_window_days": self.cluster_corr_window_days,
+            "stock_rs_min_percentile": self.stock_rs_min_percentile,
+            "stock_min_listing_bars": self.stock_min_listing_bars,
+            "stock_min_liquidity_quantile": self.stock_min_liquidity_quantile,
+            "stock_amount_window_days": self.stock_amount_window_days,
+            "stock_climax_vol_ratio": self.stock_climax_vol_ratio,
+            "stock_climax_drop_pct": self.stock_climax_drop_pct,
+            "stock_max_candidates": self.stock_max_candidates,
             "defaults_status": "research_unverified_defaults",
         }

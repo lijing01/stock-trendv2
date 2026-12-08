@@ -173,3 +173,245 @@ class SectorRepository:
                ORDER BY d.trade_date, d.sector_id''',
             params,
         ).df()
+
+    @staticmethod
+    def _ensure_aware(value, field):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if getattr(value, 'tzinfo', None) is None:
+            raise ValueError(f'{field} 必须包含时区')
+        return value.astimezone(SHANGHAI)
+
+    def upsert_sector_members_snapshot(self, rows):
+        """Atomically replace daily point-in-time sector member snapshots."""
+        values = []
+        for row in rows:
+            observed_at = self._ensure_aware(row['observed_at'], 'observed_at')
+            available_at = self._ensure_aware(row.get('available_at', observed_at), 'available_at')
+            values.append([
+                row['source'],
+                row['sector_type'],
+                str(row['sector_id']),
+                str(row['stock_code']),
+                observed_at,
+                row['trade_date'],
+                available_at,
+                row.get('stock_name'),
+                row.get('market'),
+                row.get('pit_status', 'pit_exact'),
+            ])
+        if not values:
+            return 0
+        groups = sorted({(row[0], row[1], row[5]) for row in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_members
+                   WHERE source=? AND sector_type=? AND trade_date=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_members
+                   (source, sector_type, sector_id, stock_code, observed_at,
+                    trade_date, available_at, stock_name, market, pit_status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def sector_members_on_date(
+        self,
+        source,
+        sector_type,
+        trade_date,
+        *,
+        as_of=None,
+        allow_static_members_replay=False,
+    ):
+        """Load point-in-time sector members for trade_date.
+
+        Never silently backfills missing historical dates with current members.
+        Only falls back when allow_static_members_replay=True, and explicitly
+        tags the returned pit_status as 'static_members_replay'.
+        """
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        exact = self.db.execute(
+            '''SELECT source, sector_type, sector_id, stock_code, stock_name,
+                 market, trade_date, observed_at, available_at, pit_status
+               FROM sector_members
+               WHERE source=? AND sector_type=? AND trade_date=?
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at<=?))
+               ORDER BY sector_id, stock_code''',
+            [source, sector_type, trade_date, cutoff, cutoff],
+        ).df()
+        if not exact.empty:
+            statuses = {str(v) for v in exact['pit_status'].dropna().unique()}
+            pit_status = 'static_members_replay' if 'static_members_replay' in statuses else 'pit_exact'
+            return exact, pit_status
+
+        if not allow_static_members_replay:
+            return exact, 'missing_pit_members'
+
+        fallback_row = self.db.execute(
+            '''SELECT trade_date FROM sector_members
+               WHERE source=? AND sector_type=? AND trade_date IS NOT NULL
+               ORDER BY trade_date DESC LIMIT 1''',
+            [source, sector_type],
+        ).fetchone()
+        if fallback_row is None:
+            return exact, 'missing_pit_members'
+        fallback_date = fallback_row[0]
+        replay = self.db.execute(
+            '''SELECT source, sector_type, sector_id, stock_code, stock_name,
+                 market, ?::DATE AS trade_date, observed_at, available_at,
+                 'static_members_replay' AS pit_status
+               FROM sector_members
+               WHERE source=? AND sector_type=? AND trade_date=?
+               ORDER BY sector_id, stock_code''',
+            [trade_date, source, sector_type, fallback_date],
+        ).df()
+        return replay, 'static_members_replay'
+
+    def upsert_stock_daily(self, rows):
+        """Atomically upsert stock daily bars by (source, stock_code, trade_date)."""
+        values = []
+        for row in rows:
+            fetched_at = self._ensure_aware(row['fetched_at'], 'fetched_at')
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            values.append([
+                row['source'],
+                str(row['stock_code']),
+                row['trade_date'],
+                row.get('stock_name'),
+                row.get('market'),
+                row.get('open'),
+                row.get('high'),
+                row.get('low'),
+                row.get('close'),
+                row.get('pre_close'),
+                row.get('pct_change'),
+                row.get('volume'),
+                row.get('amount'),
+                row.get('is_st'),
+                row.get('is_suspended'),
+                row.get('is_limit_up'),
+                row.get('is_limit_down'),
+                row.get('list_date'),
+                fetched_at,
+                available_at,
+                row.get('status', 'final'),
+            ])
+        if not values:
+            return 0
+        keys = [(row[0], row[1], row[2]) for row in values]
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM stock_daily
+                   WHERE source=? AND stock_code=? AND trade_date=?''',
+                keys,
+            )
+            self.db.executemany(
+                '''INSERT INTO stock_daily
+                   (source, stock_code, trade_date, stock_name, market,
+                    open, high, low, close, pre_close, pct_change, volume,
+                    amount, is_st, is_suspended, is_limit_up, is_limit_down,
+                    list_date, fetched_at, available_at, status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def stock_daily_history(self, source, dates, *, stock_codes=None, as_of=None):
+        """Load final stock daily bars for exact requested dates honoring as_of."""
+        dates = list(dates)
+        if not dates:
+            return self.db.execute('SELECT * FROM stock_daily WHERE FALSE').df()
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        date_placeholders = ','.join('?' for _ in dates)
+        params = [source, *dates]
+        code_clause = ''
+        if stock_codes is not None:
+            codes = sorted({str(code) for code in stock_codes})
+            if not codes:
+                return self.db.execute('SELECT * FROM stock_daily WHERE FALSE').df()
+            code_placeholders = ','.join('?' for _ in codes)
+            code_clause = f' AND stock_code IN ({code_placeholders})'
+            params.extend(codes)
+        params.extend([cutoff, cutoff])
+        return self.db.execute(
+            f'''SELECT * FROM stock_daily
+                WHERE source=? AND trade_date IN ({date_placeholders})
+                  {code_clause}
+                  AND status='final'
+                  AND (? IS NULL OR (available_at IS NOT NULL AND available_at<=?))
+                ORDER BY stock_code, trade_date''',
+            params,
+        ).df()
+
+    def upsert_sector_breadth(self, rows):
+        """Atomically replace daily sector breadth metrics per (source, sector_type, trade_date)."""
+        values = []
+        for row in rows:
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            values.append([
+                row['source'],
+                row['sector_type'],
+                str(row['sector_id']),
+                row['trade_date'],
+                row.get('member_count'),
+                row.get('valid_member_count'),
+                row.get('breadth_coverage'),
+                row.get('up_ratio'),
+                row.get('limit_up_ratio'),
+                row.get('median_pct_change'),
+                row.get('vol_up_ratio'),
+                row.get('above_ma20_up_ratio'),
+                available_at,
+                row.get('pit_status', 'pit_exact'),
+            ])
+        if not values:
+            return 0
+        groups = sorted({(row[0], row[1], row[3]) for row in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_breadth_daily
+                   WHERE source=? AND sector_type=? AND trade_date=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_breadth_daily
+                   (source, sector_type, sector_id, trade_date,
+                    member_count, valid_member_count, breadth_coverage,
+                    up_ratio, limit_up_ratio, median_pct_change,
+                    vol_up_ratio, above_ma20_up_ratio, available_at, pit_status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def sector_breadth_on_date(self, source, sector_type, trade_date, *, as_of=None):
+        """Load sector breadth rows visible at as_of."""
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        return self.db.execute(
+            '''SELECT * FROM sector_breadth_daily
+               WHERE source=? AND sector_type=? AND trade_date=?
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at<=?))
+               ORDER BY sector_id''',
+            [source, sector_type, trade_date, cutoff, cutoff],
+        ).df()
