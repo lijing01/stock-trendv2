@@ -225,6 +225,14 @@ class SectorRepository:
             raise
         return len(values)
 
+    def _table_columns(self, table_name):
+        rows = self.db.execute(
+            '''SELECT column_name FROM information_schema.columns
+               WHERE table_schema='main' AND table_name=?''',
+            [table_name],
+        ).fetchall()
+        return {row[0] for row in rows}
+
     def sector_members_on_date(
         self,
         source,
@@ -240,7 +248,18 @@ class SectorRepository:
         Only falls back when allow_static_members_replay=True, and explicitly
         tags the returned pit_status as 'static_members_replay'.
         """
+        import pandas as pd
+
         cutoff = self._ensure_aware(as_of, 'as_of')
+        cols = self._table_columns('sector_members')
+        required_cols = {'trade_date', 'available_at', 'pit_status', 'stock_name', 'market'}
+        if not required_cols <= cols:
+            empty = pd.DataFrame(columns=[
+                'source', 'sector_type', 'sector_id', 'stock_code', 'stock_name',
+                'market', 'trade_date', 'observed_at', 'available_at', 'pit_status',
+            ])
+            return empty, 'missing_pit_members'
+
         exact = self.db.execute(
             '''SELECT source, sector_type, sector_id, stock_code, stock_name,
                  market, trade_date, observed_at, available_at, pit_status
@@ -334,7 +353,11 @@ class SectorRepository:
 
     def stock_daily_history(self, source, dates, *, stock_codes=None, as_of=None):
         """Load final stock daily bars for exact requested dates honoring as_of."""
+        import pandas as pd
+
         dates = list(dates)
+        if not self._table_columns('stock_daily'):
+            return pd.DataFrame()
         if not dates:
             return self.db.execute('SELECT * FROM stock_daily WHERE FALSE').df()
         cutoff = self._ensure_aware(as_of, 'as_of')
@@ -407,6 +430,10 @@ class SectorRepository:
 
     def sector_breadth_on_date(self, source, sector_type, trade_date, *, as_of=None):
         """Load sector breadth rows visible at as_of."""
+        import pandas as pd
+
+        if not self._table_columns('sector_breadth_daily'):
+            return pd.DataFrame()
         cutoff = self._ensure_aware(as_of, 'as_of')
         return self.db.execute(
             '''SELECT * FROM sector_breadth_daily

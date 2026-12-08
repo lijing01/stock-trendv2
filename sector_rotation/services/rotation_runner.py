@@ -88,6 +88,15 @@ def valid_cached_report(
             return None
         if hs_digest != hotspots_sha256:
             return None
+    selection_path = metadata.get("selection_path")
+    selection_sha256 = metadata.get("selection_sha256")
+    if selection_path and selection_sha256:
+        try:
+            sel_digest = hashlib.sha256(Path(selection_path).read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if sel_digest != selection_sha256:
+            return None
     return metadata
 
 
@@ -114,6 +123,19 @@ def _read_valid_close_hotspots(path: Path) -> dict[str, Any] | None:
         or payload.get("report_status") != "close"
         or not payload.get("trade_date")
         or not isinstance(payload.get("groups"), dict)
+    ):
+        return None
+    return payload
+
+
+def _read_valid_close_selection(path: Path) -> dict[str, Any] | None:
+    payload = _read_metadata(path)
+    if not payload:
+        return None
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("report_status") != "close"
+        or not payload.get("trade_date")
     ):
         return None
     return payload
@@ -298,6 +320,50 @@ def _build_hotspots(
     )
 
 
+def _build_selection(
+    raw_dir: Path,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    summary: Mapping[str, Any],
+    *,
+    config: Config,
+    selection_path: Path | None,
+    db_path: Path | None,
+    benchmark_path: Path | None,
+    close_selection_path: Path,
+    allow_static_members_replay: bool,
+) -> dict[str, Any] | None:
+    if not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
+        return None
+
+    from .stock_selector import resolve_selection_for_report
+
+    finished_at = datetime.fromisoformat(str(summary["finished_at"])).astimezone(SHANGHAI)
+    if report_status == "intraday" and selection_path is None:
+        preserved = _read_valid_close_selection(close_selection_path)
+        if preserved is not None:
+            try:
+                close_trade_date = date.fromisoformat(str(preserved.get("trade_date", "")))
+            except ValueError:
+                close_trade_date = None
+            if close_trade_date is not None and close_trade_date < target_date:
+                return preserved
+
+    return resolve_selection_for_report(
+        raw_dir,
+        calendar,
+        as_of=target_date,
+        report_status=report_status,
+        selection_path=selection_path,
+        db_path=db_path,
+        benchmark_path=benchmark_path,
+        allow_static_members_replay=allow_static_members_replay,
+        known_at=finished_at,
+        config=config,
+    )
+
+
 def _render(
     raw_dir: Path,
     calendar: list[date],
@@ -305,6 +371,7 @@ def _render(
     report_status: str,
     summary: dict,
     hotspots: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
 ) -> str:
     from .rotation_report import load_rankings, render_report
 
@@ -337,6 +404,7 @@ def _render(
         collection_started_at=started_at,
         collection_finished_at=finished_at,
         hotspots=hotspots,
+        selection=selection,
     )
 
 
@@ -353,6 +421,11 @@ def run(
     breadth_path: Path | None = None,
     hotspots_output: Path | None = None,
     close_hotspots_path: Path | None = None,
+    selection_path: Path | None = None,
+    db_path: Path | None = None,
+    selection_output: Path | None = None,
+    close_selection_path: Path | None = None,
+    allow_static_members_replay: bool = False,
     config: Config | None = None,
 ) -> dict:
     now = _shanghai(now)
@@ -367,6 +440,8 @@ def run(
     old_valid = _valid_any_cached_report(output, metadata_path) is not None
     resolved_hotspots_output = hotspots_output or output.with_name(f"{output.stem}-hotspots.json")
     resolved_close_hotspots = close_hotspots_path or output.with_name(f"{output.stem}-hotspots-close.json")
+    resolved_selection_output = selection_output or output.with_name(f"{output.stem}-selection.json")
+    resolved_close_selection = close_selection_path or output.with_name(f"{output.stem}-selection-close.json")
     try:
         if probe_fn is None:
             from sector_rotation.benchmarks.tdx_p0_probe import probe
@@ -386,13 +461,35 @@ def run(
             breadth_path=breadth_path,
             close_hotspots_path=resolved_close_hotspots,
         )
-        if hotspots is None:
+        selection = _build_selection(
+            probe_dir / "raw",
+            calendar_values,
+            decision.target_date,
+            decision.report_status,
+            summary,
+            config=cfg,
+            selection_path=selection_path,
+            db_path=db_path,
+            benchmark_path=benchmark_path,
+            close_selection_path=resolved_close_selection,
+            allow_static_members_replay=allow_static_members_replay,
+        )
+        if hotspots is None and selection is None:
             html = _render(
                 probe_dir / "raw",
                 calendar_values,
                 decision.target_date,
                 decision.report_status,
                 summary,
+            )
+        elif selection is None:
+            html = _render(
+                probe_dir / "raw",
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                hotspots,
             )
         else:
             html = _render(
@@ -402,6 +499,7 @@ def run(
                 decision.report_status,
                 summary,
                 hotspots,
+                selection,
             )
         finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
         html_bytes = html.encode("utf-8")
@@ -432,6 +530,15 @@ def run(
             if decision.report_status == "close":
                 metadata["close_hotspots_path"] = str(resolved_close_hotspots)
                 publish_files.append((resolved_close_hotspots, hotspots_bytes))
+        if selection is not None:
+            selection_bytes = json.dumps(selection, ensure_ascii=False, indent=2).encode("utf-8")
+            metadata["selection_path"] = str(resolved_selection_output)
+            metadata["selection_sha256"] = hashlib.sha256(selection_bytes).hexdigest()
+            metadata["selection_pit_status"] = selection.get("pit_status")
+            publish_files.append((resolved_selection_output, selection_bytes))
+            if decision.report_status == "close":
+                metadata["close_selection_path"] = str(resolved_close_selection)
+                publish_files.append((resolved_close_selection, selection_bytes))
         publish_files.append(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
@@ -446,6 +553,9 @@ def run(
         if hotspots is not None:
             result["hotspots"] = str(resolved_hotspots_output)
             result["close_trade_date"] = hotspots.get("trade_date")
+        if selection is not None:
+            result["selection"] = str(resolved_selection_output)
+            result["selection_pit_status"] = selection.get("pit_status")
         return result
     except Exception as exc:
         preservation = (
@@ -469,6 +579,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--benchmark-name", help="基准名称")
     parser.add_argument("--breadth", type=Path, help="可选；成分广度 CSV")
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
+    parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径")
+    parser.add_argument("--db", type=Path, help="可选；含点时成分股与个股日线的 DuckDB 数据库路径")
+    parser.add_argument("--allow-static-members-replay", action="store_true", help="显式允许静态成分股回放并强制标注 static_members_replay")
+    parser.add_argument("--selection-output", type=Path, help="可选；同批次双板块选股 JSON 输出路径")
     args = parser.parse_args(argv)
     metadata = args.metadata or args.output.with_suffix(".json")
     result = run(
@@ -479,6 +593,10 @@ def main(argv: list[str] | None = None) -> None:
         benchmark_name=args.benchmark_name,
         breadth_path=args.breadth,
         hotspots_output=args.hotspots_output,
+        selection_path=args.selection,
+        db_path=args.db,
+        selection_output=args.selection_output,
+        allow_static_members_replay=args.allow_static_members_replay,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["action"] in {"failed", "unavailable"}:

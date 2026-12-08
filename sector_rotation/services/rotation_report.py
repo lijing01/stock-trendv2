@@ -514,6 +514,9 @@ def _render_selection_section(
     candidates = list(selection.get("candidate_stocks") or [])
     distorted = list(selection.get("weight_distorted_sectors") or [])
     clusters = list(selection.get("concept_clusters") or [])
+    concept_leaders = list(selection.get("concept_leaders") or [])
+    industry_leaders = list(selection.get("industry_leaders") or [])
+    readiness_note = selection.get("readiness_note")
 
     warnings = []
     if report_status == "intraday":
@@ -525,16 +528,47 @@ def _render_selection_section(
             f'<div class="warn-box"><b>静态成分股回放警告（static_members_replay）</b>'
             f'{escape(str(selection.get("replay_warning") or "历史日期缺失当日成分股快照，存在前视偏差，仅作研究观察。"))}</div>'
         )
+    if readiness_note:
+        warnings.append(
+            f'<div class="notice"><b>M1/M2 数据就绪提示</b>{escape(str(readiness_note))}</div>'
+        )
 
     summary_items = [
         f'<span><b>收盘基准</b> {escape(trade_date)}</span>',
         f'<span><b>PIT口径</b> {escape(pit_status)}</span>',
         f'<span><b>模型</b> {escape(str(models.get("concept_model", "—")))} / {escape(str(models.get("industry_model", "—")))}</span>',
         f'<span><b>去重概念簇</b> {summary.get("dedup_cluster_count", 0)}</span>',
+        f'<span><b>行业Top30%</b> {summary.get("industry_leader_count", 0)}</span>',
         f'<span><b>双板块共振股</b> {q_counts.get("dual_resonance", 0)}</span>',
         f'<span><b>强势观察池</b> {len(candidates)}</span>',
         f'<span>{escape(str(selection.get("research_status", "研究观察")))}</span>',
     ]
+
+    top_concepts_text = (
+        "；".join(
+            f"{escape(str(cl['representative_name']))}({cl.get('member_concept_count', 1)}概念/{escape(str(cl.get('confirmed_stage', '未知')))})"
+            for cl in clusters[:5]
+        )
+        if clusters
+        else (
+            "；".join(
+                f"{escape(str(sc['sector_name']))}({sc['total_score']:.1f})"
+                for sc in concept_leaders[:5]
+                if sc.get("total_score") is not None
+            )
+            if concept_leaders
+            else "无"
+        )
+    )
+    top_industries_text = (
+        "；".join(
+            f"{escape(str(ind['sector_name']))}({ind['total_score']:.1f})"
+            for ind in industry_leaders[:5]
+            if ind.get("total_score") is not None
+        )
+        if industry_leaders
+        else "无"
+    )
 
     detail_lines = [
         f'<li><b>四象限分布：</b>双板块共振 {q_counts.get("dual_resonance", 0)} · '
@@ -551,16 +585,8 @@ def _render_selection_section(
             else "（无）"
         )
         + "。</li>",
-        f'<li><b>去重热点簇 Top5：</b>'
-        + (
-            "；".join(
-                f"{escape(str(cl['representative_name']))}({cl.get('member_concept_count', 1)}概念/{escape(str(cl.get('confirmed_stage', '未知')))})"
-                for cl in clusters[:5]
-            )
-            if clusters
-            else "无"
-        )
-        + "。</li>",
+        f"<li><b>概念领先 Top5：</b>{top_concepts_text}。</li>",
+        f"<li><b>行业强度 Top5：</b>{top_industries_text}。</li>",
         f'<li><b>研究声明：</b>{escape(str(selection.get("research_note") or "研究观察，不构成投资建议。"))}</li>',
     ]
 
@@ -828,6 +854,10 @@ def main(argv=None):
     parser.add_argument("--breadth", type=Path, help="可选；成分广度 CSV")
     parser.add_argument("--compare-raw", type=Path, help="可选；下一批次 raw 目录，用于同源收盘一致性检查")
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
+    parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径（cli.py select 输出）")
+    parser.add_argument("--db", type=Path, help="可选；含点时成分股与个股日线的 DuckDB 数据库路径")
+    parser.add_argument("--allow-static-members-replay", action="store_true", help="显式允许静态成分股回放并强制标注 static_members_replay")
+    parser.add_argument("--selection-output", type=Path, help="可选；同批次双板块选股 JSON 输出路径")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -835,6 +865,7 @@ def main(argv=None):
     all_days = sorted(set(calendar + args.extra_trading_date))
 
     from .hotspots import build_hotspot_report, compare_close_consistency
+    from .stock_selector import resolve_selection_for_report
 
     same_source = None
     if args.compare_raw is not None:
@@ -851,7 +882,18 @@ def main(argv=None):
         breadth_path=args.breadth,
         same_source_check=same_source,
     )
+    selection = resolve_selection_for_report(
+        args.raw,
+        all_days,
+        as_of=args.as_of,
+        report_status=args.report_status,
+        selection_path=args.selection,
+        db_path=args.db,
+        benchmark_path=args.benchmark,
+        allow_static_members_replay=args.allow_static_members_replay,
+    )
     hotspots_out = args.hotspots_output or args.output.with_name(f"{args.output.stem}-hotspots.json")
+    selection_out = args.selection_output or args.output.with_name(f"{args.output.stem}-selection.json")
     generate_report(
         args.raw,
         args.output,
@@ -861,6 +903,8 @@ def main(argv=None):
         report_status=args.report_status,
         hotspots=hotspots,
         hotspots_output=hotspots_out,
+        selection=selection,
+        selection_output=selection_out,
     )
     print(args.output)
 
