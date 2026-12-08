@@ -1,0 +1,340 @@
+"""Generate or reuse the latest TDX rotation report according to market state."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Callable, Iterable
+
+from .calendar import SHANGHAI, trading_dates
+
+
+CACHE_TTL = timedelta(minutes=5)
+OPEN_TIME = time(9, 30)
+CLOSE_TIME = time(15)
+FINAL_TIME = time(16)
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str
+    report_status: str | None
+    target_date: date | None
+    message: str
+
+
+def _shanghai(value: datetime | None) -> datetime:
+    value = value or datetime.now(SHANGHAI)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=SHANGHAI)
+    return value.astimezone(SHANGHAI)
+
+
+def _read_metadata(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _parse_finished_at(metadata: dict) -> datetime | None:
+    try:
+        value = datetime.fromisoformat(str(metadata["finished_at"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if value.tzinfo is None:
+        return None
+    return value.astimezone(SHANGHAI)
+
+
+def valid_cached_report(
+    output: Path,
+    metadata_path: Path,
+    *,
+    report_status: str,
+    target_date: date,
+) -> dict | None:
+    metadata = _read_metadata(metadata_path)
+    if not metadata or not output.is_file():
+        return None
+    if (
+        metadata.get("schema_version") != 1
+        or metadata.get("report_status") != report_status
+        or metadata.get("target_date") != target_date.isoformat()
+        or _parse_finished_at(metadata) is None
+    ):
+        return None
+    try:
+        digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return metadata if metadata.get("report_sha256") == digest else None
+
+
+def _valid_any_cached_report(output: Path, metadata_path: Path) -> dict | None:
+    metadata = _read_metadata(metadata_path)
+    if not metadata:
+        return None
+    try:
+        status = str(metadata["report_status"])
+        target = date.fromisoformat(str(metadata["target_date"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return valid_cached_report(
+        output, metadata_path, report_status=status, target_date=target
+    )
+
+
+def decide(
+    now: datetime,
+    calendar: Iterable[date],
+    output: Path,
+    metadata_path: Path,
+) -> Decision:
+    now = _shanghai(now)
+    days = sorted(set(calendar))
+    today = now.date()
+    is_trading_day = today in set(days)
+    current = now.time().replace(tzinfo=None)
+
+    if is_trading_day and OPEN_TIME <= current <= CLOSE_TIME:
+        cached = valid_cached_report(
+            output, metadata_path, report_status="intraday", target_date=today
+        )
+        if cached:
+            finished = _parse_finished_at(cached)
+            age = now - finished if finished is not None else None
+            if age is not None and timedelta(0) <= age <= CACHE_TTL:
+                return Decision("reuse", "intraday", today, "盘中报告仍在五分钟缓存期内")
+        return Decision("generate", "intraday", today, "盘中报告缺失或已超过五分钟")
+
+    if is_trading_day and CLOSE_TIME < current < FINAL_TIME:
+        cached = valid_cached_report(
+            output, metadata_path, report_status="intraday", target_date=today
+        )
+        if cached:
+            return Decision("reuse", "intraday", today, "收盘数据待确认，保留最近盘中报告")
+        previous = max((day for day in days if day < today), default=None)
+        if previous is not None and valid_cached_report(
+            output, metadata_path, report_status="close", target_date=previous
+        ):
+            return Decision("reuse", "close", previous, "收盘数据待确认，显示最近盘后报告")
+        return Decision("unavailable", "close", previous, "收盘数据待确认，当前没有有效报告")
+
+    if is_trading_day and current >= FINAL_TIME:
+        cached = valid_cached_report(
+            output, metadata_path, report_status="close", target_date=today
+        )
+        if cached:
+            return Decision("reuse", "close", today, "已有当日有效盘后报告")
+        return Decision("generate", "close", today, "当日盘后报告缺失")
+
+    previous = max((day for day in days if day < today), default=None)
+    if previous is not None:
+        cached = valid_cached_report(
+            output, metadata_path, report_status="close", target_date=previous
+        )
+        if cached:
+            return Decision("reuse", "close", previous, "复用最近交易日盘后报告")
+    return Decision("unavailable", "close", previous, "当前没有可复用的有效盘后报告")
+
+
+def validate_probe_summary(summary: dict) -> None:
+    types = summary.get("types")
+    if not isinstance(types, dict) or set(types) != {"GN", "HY"}:
+        raise ValueError("采集结果必须同时包含概念和行业板块")
+    if _parse_finished_at(summary) is None:
+        raise ValueError("采集结果缺少有效完成时间")
+    for type_name in ("GN", "HY"):
+        item = types[type_name]
+        expected = item.get("catalog_count")
+        if (
+            not isinstance(expected, int)
+            or expected < 1
+            or item.get("duplicate_codes")
+            or item.get("requested") != expected
+            or item.get("successful") != expected
+            or item.get("failed") != 0
+            or item.get("coverage") != 1.0
+            or item.get("bars_with_duplicate_dates") != 0
+            or item.get("bars_with_invalid_ohlc") != 0
+            or item.get("bars_with_missing_prices") != 0
+        ):
+            raise ValueError(f"{type_name} 采集不完整或数据校验失败")
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _publish_pair(output: Path, html: bytes, metadata_path: Path, metadata: bytes) -> None:
+    old_output = output.read_bytes() if output.is_file() else None
+    old_metadata = metadata_path.read_bytes() if metadata_path.is_file() else None
+    try:
+        _atomic_write(output, html)
+        _atomic_write(metadata_path, metadata)
+    except BaseException:
+        if old_output is None:
+            output.unlink(missing_ok=True)
+        else:
+            _atomic_write(output, old_output)
+        if old_metadata is None:
+            metadata_path.unlink(missing_ok=True)
+        else:
+            _atomic_write(metadata_path, old_metadata)
+        raise
+
+
+def _render(
+    raw_dir: Path,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    summary: dict,
+) -> str:
+    from .rotation_report import load_rankings, render_report
+
+    dates, rankings, coverage = load_rankings(
+        raw_dir,
+        calendar,
+        as_of=target_date,
+        include_as_of=True,
+    )
+    for type_name in ("GN", "HY"):
+        expected = summary["types"][type_name]["catalog_count"]
+        incomplete = [
+            str(day)
+            for day in dates
+            if coverage[type_name][day] != (expected, expected)
+        ]
+        if incomplete:
+            raise ValueError(
+                f"{type_name} 以下日期覆盖不完整：" + ",".join(incomplete)
+            )
+    started_at = datetime.fromisoformat(summary["started_at"]).astimezone(SHANGHAI)
+    finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
+    return render_report(
+        dates,
+        rankings,
+        coverage,
+        generated_at=finished_at,
+        source_note=f"数据目录：{raw_dir}",
+        report_status=report_status,
+        collection_started_at=started_at,
+        collection_finished_at=finished_at,
+    )
+
+
+def run(
+    output: Path,
+    metadata_path: Path,
+    data_root: Path,
+    *,
+    now: datetime | None = None,
+    calendar: Iterable[date] | None = None,
+    probe_fn: Callable | None = None,
+) -> dict:
+    now = _shanghai(now)
+    calendar_values = sorted(set(calendar if calendar is not None else trading_dates()))
+    decision = decide(now, calendar_values, output, metadata_path)
+    if decision.action != "generate":
+        return {"action": decision.action, "message": decision.message, "output": str(output)}
+
+    stamp = now.strftime("%Y%m%d-%H%M%S-%f")
+    probe_dir = data_root / f"tdx-report-{stamp}"
+    old_valid = _valid_any_cached_report(output, metadata_path) is not None
+    try:
+        if probe_fn is None:
+            from sector_rotation.benchmarks.tdx_p0_probe import probe
+
+            probe_fn = probe
+        summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
+        validate_probe_summary(summary)
+        html = _render(
+            probe_dir / "raw",
+            calendar_values,
+            decision.target_date,
+            decision.report_status,
+            summary,
+        )
+        finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
+        html_bytes = html.encode("utf-8")
+        metadata = {
+            "schema_version": 1,
+            "report_status": decision.report_status,
+            "target_date": decision.target_date.isoformat(),
+            "started_at": summary["started_at"],
+            "finished_at": finished_at.isoformat(),
+            "data_dir": str(probe_dir),
+            "report_sha256": hashlib.sha256(html_bytes).hexdigest(),
+            "coverage": {
+                name: {
+                    "valid": summary["types"][name]["successful"],
+                    "expected": summary["types"][name]["catalog_count"],
+                }
+                for name in ("GN", "HY")
+            },
+        }
+        _publish_pair(
+            output,
+            html_bytes,
+            metadata_path,
+            json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        return {
+            "action": "generated",
+            "message": decision.message,
+            "output": str(output),
+            "metadata": str(metadata_path),
+            "report_status": decision.report_status,
+        }
+    except Exception as exc:
+        preservation = (
+            "已保留上一份有效报告"
+            if old_valid and _valid_any_cached_report(output, metadata_path)
+            else "当前没有可用的旧报告"
+        )
+        return {
+            "action": "failed",
+            "message": f"刷新失败，{preservation}：{type(exc).__name__}: {exc}",
+            "output": str(output),
+        }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="按交易状态生成或复用五日板块轮动报告")
+    parser.add_argument("--output", type=Path, default=Path("reports/sector-rotation-latest.html"))
+    parser.add_argument("--metadata", type=Path)
+    parser.add_argument("--data-root", type=Path, default=Path("reports"))
+    args = parser.parse_args(argv)
+    metadata = args.metadata or args.output.with_suffix(".json")
+    result = run(args.output, metadata, args.data_root)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["action"] in {"failed", "unavailable"}:
+        print(result["message"], file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

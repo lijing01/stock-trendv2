@@ -39,3 +39,44 @@ def test_report_excludes_as_of_and_uses_stable_tie_break(tmp_path):
     assert "2026-12-04" in html
     assert "2026-12-07</th>" not in html
     assert "概念板块" in html and "行业板块" in html
+
+
+def test_intraday_report_includes_as_of_and_labels_latest_column(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    catalog = [{"code": "a", "name": "甲"}]
+    for kind in ("GN", "HY"):
+        (raw / f"catalog_{kind}.json").write_text(json.dumps(catalog), encoding="utf-8")
+        (raw / f"bars_{kind}_a.json").write_text(json.dumps([
+            {"datetime": f"2026-12-{day:02d}T00:00:00", "close": 100 + day}
+            for day in range(1, 8)
+        ]), encoding="utf-8")
+    calendar = [date(2026, 12, day) for day in range(1, 8)]
+
+    dates, rankings, coverage = load_rankings(
+        raw, calendar, as_of=date(2026, 12, 7), include_as_of=True,
+    )
+
+    assert dates == calendar[-5:]
+    html = render_report(
+        dates, rankings, coverage,
+        generated_at=datetime(2026, 12, 7, 10, 5),
+        source_note="test",
+        report_status="intraday",
+        collection_started_at=datetime(2026, 12, 7, 10, 4),
+        collection_finished_at=datetime(2026, 12, 7, 10, 5),
+    )
+    assert "A股五日热点轮动（盘中）" in html
+    assert "2026-12-07 <em>盘中</em>" in html
+    assert "最新日期为采集时的盘中值，不是收盘价" in html
+    assert "采集开始：2026-12-07 10:04:00 CST" in html
+    assert "采集完成：2026-12-07 10:05:00 CST" in html
+
+
+def test_report_rejects_unknown_status():
+    try:
+        render_report([], {}, {}, generated_at=datetime.now(), source_note="test", report_status="draft")
+    except ValueError as error:
+        assert "report_status" in str(error)
+    else:
+        raise AssertionError("unknown report status must be rejected")
