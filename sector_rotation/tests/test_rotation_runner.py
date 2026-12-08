@@ -323,7 +323,7 @@ def test_runner_publishes_close_hotspots_and_preserves_them_during_intraday(tmp_
     assert intraday_json["same_source_check"]["check_type"] == "same_source_check"
     assert json.loads(close_hotspots.read_text(encoding="utf-8")) == close_json
     html = output.read_text(encoding="utf-8")
-    assert "盘中隔离提示" in html
+    assert "盘中已隔离" in html
     assert "GN021" in html
     assert "同源检查" in html
     assert rotation_runner.valid_cached_report(

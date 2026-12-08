@@ -947,6 +947,7 @@ def build_hotspot_report(
                 "launch_signals": [],
                 "lifecycle_dates": [],
                 "lifecycle_history": [],
+                "unified_rows": [],
                 "stage_summary": {},
                 "lifecycle_stats": {},
             }
@@ -1001,6 +1002,14 @@ def build_hotspot_report(
             launch_rows.sort(key=lambda row: (row["current_rank"] or 9999.0, row["sector_id"]))
 
             active_lifecycles = _select_lifecycle_display(lifecycles, basic_rows[: cfg.candidate_top_n], launch_rows)
+            basic_by_id = {row["sector_id"]: row for row in basic_rows}
+            unified_basic = _build_unified_rows(
+                primary_rows=basic_rows[: cfg.candidate_top_n],
+                primary_role="basic",
+                launch_rows=launch_rows[: cfg.candidate_top_n],
+                all_rows_by_id=basic_by_id,
+                lifecycles=lifecycles,
+            )
             groups_output[type_name] = {
                 "type": type_name,
                 "label": label,
@@ -1024,6 +1033,7 @@ def build_hotspot_report(
                         "confirmed_candidates": [],
                         "confirmed_count": 0,
                         "launch_signals": [],
+                        "unified_rows": [],
                     },
                     "full_v1": {
                         "enabled": False,
@@ -1031,11 +1041,13 @@ def build_hotspot_report(
                         "confirmed_candidates": [],
                         "confirmed_count": 0,
                         "launch_signals": [],
+                        "unified_rows": [],
                     },
                 },
                 "launch_signals": launch_rows[: cfg.candidate_top_n],
                 "lifecycle_dates": [day.isoformat() for day in history_dates],
                 "lifecycle_history": active_lifecycles,
+                "unified_rows": unified_basic,
                 "stage_summary": _stage_counts(lifecycles),
                 "lifecycle_stats": summarize_lifecycle_stats(list(lifecycles.values())),
             }
@@ -1059,13 +1071,17 @@ def build_hotspot_report(
         if breadth_map is None:
             light_status += "|missing_breadth"
 
-        light_confirmed_all = [
-            _format_candidate_row(
+        light_all_rows_by_id = {
+            item.sector_id: _format_candidate_row(
                 item,
                 light_lifecycles.get(item.sector_id),
                 (breadth_map or {}).get((close_as_of, item.sector_id), (None, None, None)),
                 data_status=light_status,
             )
+            for item in light_latest
+        }
+        light_confirmed_all = [
+            light_all_rows_by_id[item.sector_id]
             for item in light_latest
             if is_confirmed_candidate(item, cfg)
         ]
@@ -1073,12 +1089,7 @@ def build_hotspot_report(
         light_confirmed_top = light_confirmed_all[: cfg.candidate_top_n]
 
         light_launch = [
-            _format_candidate_row(
-                item,
-                light_lifecycles.get(item.sector_id),
-                (breadth_map or {}).get((close_as_of, item.sector_id), (None, None, None)),
-                data_status=light_status,
-            )
+            light_all_rows_by_id[item.sector_id]
             for item in light_latest
             if (
                 item.stage == "启动"
@@ -1095,6 +1106,13 @@ def build_hotspot_report(
                 row["current_rank"] or 9999.0,
                 row["sector_id"],
             )
+        )
+        light_unified = _build_unified_rows(
+            primary_rows=light_confirmed_top,
+            primary_role="candidate",
+            launch_rows=light_launch[: cfg.candidate_top_n],
+            all_rows_by_id=light_all_rows_by_id,
+            lifecycles=light_lifecycles,
         )
 
         full_model_block: dict[str, Any]
@@ -1113,24 +1131,23 @@ def build_hotspot_report(
                 if isinstance(item, HotspotScore)
             ]
             full_status = f"research_default|{replay_code}|external_breadth_pit_unverified"
-            full_confirmed_all = [
-                _format_candidate_row(
+            full_all_rows_by_id = {
+                item.sector_id: _format_candidate_row(
                     item,
                     full_lifecycles.get(item.sector_id),
                     (breadth_map or {}).get((close_as_of, item.sector_id), (None, None, None)),
                     data_status=full_status,
                 )
                 for item in full_latest
+            }
+            full_confirmed_all = [
+                full_all_rows_by_id[item.sector_id]
+                for item in full_latest
                 if is_confirmed_candidate(item, cfg)
             ]
             full_confirmed_all.sort(key=lambda row: (-(row["total_score"] or -1.0), row["sector_id"]))
             full_launch = [
-                _format_candidate_row(
-                    item,
-                    full_lifecycles.get(item.sector_id),
-                    (breadth_map or {}).get((close_as_of, item.sector_id), (None, None, None)),
-                    data_status=full_status,
-                )
+                full_all_rows_by_id[item.sector_id]
                 for item in full_latest
                 if item.stage == "启动"
             ]
@@ -1141,6 +1158,13 @@ def build_hotspot_report(
                     row["sector_id"],
                 )
             )
+            full_unified = _build_unified_rows(
+                primary_rows=full_confirmed_all[: cfg.candidate_top_n],
+                primary_role="candidate",
+                launch_rows=full_launch[: cfg.candidate_top_n],
+                all_rows_by_id=full_all_rows_by_id,
+                lifecycles=full_lifecycles,
+            )
             full_model_block = {
                 "enabled": True,
                 "model_version": "full_v1",
@@ -1148,6 +1172,7 @@ def build_hotspot_report(
                 "displayed_count": len(full_confirmed_all[: cfg.candidate_top_n]),
                 "confirmed_candidates": full_confirmed_all[: cfg.candidate_top_n],
                 "launch_signals": full_launch[: cfg.candidate_top_n],
+                "unified_rows": full_unified,
             }
             primary_lifecycles = full_lifecycles
         else:
@@ -1164,6 +1189,7 @@ def build_hotspot_report(
                 "displayed_count": 0,
                 "confirmed_candidates": [],
                 "launch_signals": [],
+                "unified_rows": [],
             }
             primary_lifecycles = light_lifecycles
 
@@ -1191,12 +1217,14 @@ def build_hotspot_report(
                     "displayed_count": len(light_confirmed_top),
                     "confirmed_candidates": light_confirmed_top,
                     "launch_signals": light_launch[: cfg.candidate_top_n],
+                    "unified_rows": light_unified,
                 },
                 "full_v1": full_model_block,
             },
             "launch_signals": light_launch[: cfg.candidate_top_n],
             "lifecycle_dates": [day.isoformat() for day in history_dates],
             "lifecycle_history": lifecycle_display,
+            "unified_rows": light_unified,
             "stage_summary": _stage_counts(primary_lifecycles),
             "lifecycle_stats": summarize_lifecycle_stats(list(primary_lifecycles.values())),
         }
@@ -1329,3 +1357,86 @@ def _select_lifecycle_display(
         seen.add(lifecycle.sector_id)
 
     return [lifecycles[sid].to_dict() for sid in selected_ids[:limit]]
+
+
+def _compact_history(lifecycle: SectorLifecycle | None, *, tail: int = 10) -> list[dict[str, Any]]:
+    if lifecycle is None:
+        return []
+    return [
+        {
+            "trade_date": point.trade_date.isoformat(),
+            "raw_signal": point.raw_signal,
+            "confirmed_stage": point.confirmed_stage,
+            "is_today_unknown": point.is_today_unknown,
+        }
+        for point in lifecycle.history[-tail:]
+    ]
+
+
+def _build_unified_rows(
+    *,
+    primary_rows: Sequence[Mapping[str, Any]],
+    primary_role: str,
+    launch_rows: Sequence[Mapping[str, Any]],
+    all_rows_by_id: Mapping[str, Mapping[str, Any]],
+    lifecycles: Mapping[str, SectorLifecycle],
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Merge primary candidates/basic observations, launch signals, and active lifecycle rows uniquely."""
+    stage_order = {"高潮": 0, "发酵": 1, "启动": 2, "分歧": 3, "退潮": 4, "未知": 5, "未确认": 6, "普通": 7}
+    launch_ids = {str(row["sector_id"]) for row in launch_rows}
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def attach(base_row: Mapping[str, Any], roles: list[str]) -> None:
+        sid = str(base_row["sector_id"])
+        row = dict(base_row)
+        row["roles"] = roles
+        row["history"] = _compact_history(lifecycles.get(sid))
+        merged.append(row)
+        seen.add(sid)
+
+    for row in primary_rows:
+        sid = str(row["sector_id"])
+        if sid in seen:
+            continue
+        roles = [primary_role]
+        if sid in launch_ids:
+            roles.append("launch")
+        attach(row, roles)
+
+    for row in launch_rows:
+        sid = str(row["sector_id"])
+        if sid in seen:
+            continue
+        attach(row, ["launch"])
+
+    active_candidates: list[tuple[int, float, str, SectorLifecycle]] = []
+    for sid, lifecycle in lifecycles.items():
+        if sid in seen or lifecycle.latest is None:
+            continue
+        latest = lifecycle.latest
+        if (
+            latest.confirmed_stage in ACTIVE_STAGES
+            or latest.raw_signal in ACTIVE_STAGES
+            or latest.is_today_unknown
+        ):
+            row_info = all_rows_by_id.get(sid)
+            rank_val = (
+                float(row_info["current_rank"])
+                if row_info and row_info.get("current_rank") is not None
+                else 9999.0
+            )
+            active_candidates.append(
+                (stage_order.get(latest.confirmed_stage, 9), rank_val, sid, lifecycle)
+            )
+    active_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    for _, _, sid, _ in active_candidates:
+        if len(merged) >= limit:
+            break
+        base_row = all_rows_by_id.get(sid)
+        if base_row is not None:
+            attach(base_row, ["lifecycle"])
+
+    return merged[:limit]

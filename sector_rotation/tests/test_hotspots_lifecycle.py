@@ -529,9 +529,12 @@ def test_real_tdx_batches_close_and_intraday_consistency():
         report_status="close",
         hotspots=close_a,
     )
-    assert "收盘候选榜与生命周期" in html_close
+    assert "收盘热点与生命周期" in html_close
+    assert html_close.count('class="hs-table"') == 2
     assert "基础观察" in html_close
     assert "同源检查" in html_close
     assert close_a["catalog_fingerprint"][:12] in html_close
-    first_gn = close_a["groups"]["GN"]["basic_observation"]["rows"][0]
+    gn_unified = close_a["groups"]["GN"]["unified_rows"]
+    assert len(gn_unified) == len({row["sector_id"] for row in gn_unified})
+    first_gn = gn_unified[0]
     assert first_gn["sector_id"] in html_close and first_gn["sector_name"] in html_close

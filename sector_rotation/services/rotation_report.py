@@ -14,6 +14,12 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TYPE_LABELS = {"GN": "概念板块", "HY": "行业板块"}
+ROLE_META = {
+    "candidate": ("持续候选", "role-cand"),
+    "basic": ("基础观察", "role-basic"),
+    "launch": ("启动信号", "role-launch"),
+    "lifecycle": ("阶段跟踪", "role-life"),
+}
 
 
 def _read_json(path: Path):
@@ -92,7 +98,14 @@ def load_rankings(
     return target_dates, rankings, coverage
 
 
-def _fmt_pct(value: float | None) -> str:
+def _fmt_pct_span(value: float | None) -> str:
+    if value is None:
+        return '<span class="flat">—</span>'
+    css = "up-txt" if value > 0 else "down-txt" if value < 0 else "flat-txt"
+    return f'<span class="{css}">{value * 100:+.2f}%</span>'
+
+
+def _fmt_pct_plain(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{value * 100:+.2f}%"
@@ -102,22 +115,6 @@ def _fmt_num(value: float | None, digits: int = 2) -> str:
     if value is None:
         return "—"
     return f"{value:.{digits}f}"
-
-
-def _fmt_breadth(row: Mapping[str, Any]) -> str:
-    score = row.get("breadth_score")
-    rising = row.get("rising_member_ratio")
-    cov = row.get("breadth_coverage")
-    if score is None and rising is None:
-        return "缺失"
-    parts = []
-    if score is not None:
-        parts.append(f"{score:.1f}")
-    if rising is not None:
-        parts.append(f"涨{rising * 100:.0f}%")
-    if cov is not None:
-        parts.append(f"覆{cov * 100:.0f}%")
-    return " / ".join(parts)
 
 
 def _stage_badge_class(stage: str) -> str:
@@ -143,7 +140,7 @@ def _render_stage_cell(row: Mapping[str, Any]) -> str:
     last_stage = row.get("last_confirmed_stage")
     last_date = row.get("last_confirmed_date")
 
-    start_text = "起点未知" if start_unknown or not start_date else str(start_date)
+    start_text = "起点未知" if start_unknown or not start_date else f"{str(start_date)[5:]}起"
     dur_text = f"{duration}日" if duration is not None else "持续未知"
     parts = [f'<span class="badge {_stage_badge_class(stage)}">{escape(stage)}</span>']
     if raw != stage:
@@ -151,7 +148,7 @@ def _render_stage_cell(row: Mapping[str, Any]) -> str:
     if is_unknown:
         if last_stage and last_date:
             parts.append(
-                f'<small class="warn-text">当日状态未知 · 最近已确认:{escape(str(last_stage))}({escape(str(last_date))})</small>'
+                f'<small class="warn-text">当日未知 · 最近:{escape(str(last_stage))}({escape(str(last_date)[5:])})</small>'
             )
         else:
             parts.append('<small class="warn-text">当日状态未知</small>')
@@ -160,122 +157,187 @@ def _render_stage_cell(row: Mapping[str, Any]) -> str:
     return '<div class="cell-stack">' + "".join(parts) + "</div>"
 
 
-def _render_candidate_table(rows: list[dict[str, Any]], *, is_basic: bool = False) -> str:
+def _merge_unified_rows_fallback(
+    group: Mapping[str, Any],
+    *,
+    model_key: str | None,
+) -> list[dict[str, Any]]:
+    """Fallback row merger for callers passing legacy hotspot payloads without unified_rows."""
+    mode = group.get("mode")
+    if mode == "basic_observation":
+        primary_rows = (group.get("basic_observation") or {}).get("rows") or []
+        primary_role = "basic"
+        launch_rows = group.get("launch_signals") or []
+    else:
+        model_block = (group.get("models") or {}).get(model_key or "light_v1") or {}
+        primary_rows = model_block.get("confirmed_candidates") or []
+        primary_role = "candidate"
+        launch_rows = model_block.get("launch_signals") or group.get("launch_signals") or []
+
+    lifecycle_map: dict[str, dict[str, Any]] = {}
+    for item in group.get("lifecycle_history") or []:
+        sid = str(item.get("sector_id", ""))
+        if sid:
+            lifecycle_map[sid] = item
+
+    launch_ids = {str(r["sector_id"]) for r in launch_rows}
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def push(base: Mapping[str, Any], roles: list[str]) -> None:
+        sid = str(base["sector_id"])
+        row = dict(base)
+        row["roles"] = roles
+        lc = lifecycle_map.get(sid)
+        row["history"] = (lc.get("history") or [])[-10:] if lc else []
+        merged.append(row)
+        seen.add(sid)
+
+    for r in primary_rows:
+        sid = str(r["sector_id"])
+        if sid in seen:
+            continue
+        roles = [primary_role]
+        if sid in launch_ids:
+            roles.append("launch")
+        push(r, roles)
+
+    for r in launch_rows:
+        sid = str(r["sector_id"])
+        if sid in seen:
+            continue
+        push(r, ["launch"])
+
+    for sid, lc in lifecycle_map.items():
+        if sid in seen:
+            continue
+        latest = lc.get("latest") or {}
+        row = {
+            "sector_id": sid,
+            "sector_name": lc.get("sector_name", sid),
+            **latest,
+        }
+        push(row, ["lifecycle"])
+
+    return merged
+
+
+def _render_unified_table(
+    rows: list[dict[str, Any]],
+    *,
+    table_id: str,
+    is_basic: bool,
+    primary_role: str,
+    primary_label: str,
+    active: bool = True,
+) -> str:
+    counts = {
+        "all": len(rows),
+        primary_role: sum(primary_role in (r.get("roles") or []) for r in rows),
+        "launch": sum("launch" in (r.get("roles") or []) for r in rows),
+        "lifecycle": sum("lifecycle" in (r.get("roles") or []) for r in rows),
+    }
+
+    filter_buttons = [
+        f'<button type="button" class="pill active" data-filter="all" data-table="{table_id}">全部 ({counts["all"]})</button>',
+        f'<button type="button" class="pill" data-filter="{primary_role}" data-table="{table_id}">{escape(primary_label)} ({counts[primary_role]})</button>',
+        f'<button type="button" class="pill" data-filter="launch" data-table="{table_id}">启动信号 ({counts["launch"]})</button>',
+    ]
+    if counts["lifecycle"] > 0:
+        filter_buttons.append(
+            f'<button type="button" class="pill" data-filter="lifecycle" data-table="{table_id}">阶段跟踪 ({counts["lifecycle"]})</button>'
+        )
+
     if not rows:
-        return '<p class="empty-note">当前无满足条件的板块。</p>'
-    body = []
-    for idx, row in enumerate(rows, 1):
-        evidence = "；".join(row.get("stage_evidence") or [])
-        reason = str(row.get("change_reason") or "")
-        missing = "、".join(row.get("missing_factors") or []) or "无"
-        score_text = "—" if is_basic else _fmt_num(row.get("total_score"), 2)
-        excess_text = (
-            "— / —"
-            if is_basic
-            else f"{_fmt_pct(row.get('r5_excess'))} / {_fmt_pct(row.get('r10_excess'))}"
-        )
-        rs_trend = (
-            f"— / {_fmt_num(row.get('trend_score'), 0)}"
-            if is_basic
-            else f"{_fmt_num(row.get('rs_score'), 1)} / {_fmt_num(row.get('trend_score'), 0)}"
-        )
-        pcount = row.get("persistence_count")
-        pcount_text = f"{pcount}/5" if pcount is not None else "—"
-        body.append(
-            "<tr>"
-            f"<td>{idx}</td>"
-            f'<td class="left"><b>{escape(str(row["sector_name"]))}</b><small class="sub">{escape(str(row["sector_id"]))}</small></td>'
-            f"<td><b>{score_text}</b></td>"
-            f"<td>{_fmt_pct(row.get('r5'))} / {_fmt_pct(row.get('r10'))}</td>"
-            f"<td>{excess_text}</td>"
-            f"<td>{pcount_text}</td>"
-            f"<td>{rs_trend}</td>"
-            f"<td>{_fmt_num(row.get('amount_ratio'), 2)}</td>"
-            f"<td>{escape(_fmt_breadth(row))}</td>"
-            f"<td>{_render_stage_cell(row)}</td>"
-            f'<td class="left"><div class="cell-stack"><span>{escape(evidence or "—")}</span>'
-            f'<small class="sub">{escape(reason)}</small></div></td>'
-            f'<td class="left"><div class="cell-stack"><span>{escape(str(row.get("model_version", "")))}</span>'
-            f'<small class="sub">缺项:{escape(missing)}</small>'
-            f'<small class="sub">{escape(str(row.get("data_status", "")))}</small></div></td>'
-            "</tr>"
-        )
+        body_html = '<tr><td colspan="8" class="empty-note">当前无满足展示条件的板块。</td></tr>'
+    else:
+        body_rows = []
+        for idx, row in enumerate(rows, 1):
+            roles = list(row.get("roles") or [])
+            role_attr = " ".join(roles)
+            role_badges = "".join(
+                f'<span class="role {ROLE_META.get(role, (role, "role-life"))[1]}">'
+                f'{escape(ROLE_META.get(role, (role, "role-life"))[0])}</span>'
+                for role in roles
+            )
+
+            rank_val = row.get("current_rank")
+            rank_text = f"今日#{int(rank_val)}" if rank_val is not None else "今日#—"
+            pcount = row.get("persistence_count")
+            pcount_text = f"{pcount}/5上榜" if pcount is not None else "—/5上榜"
+            if is_basic:
+                score_rank_html = (
+                    f'<div class="cell-stack"><b>{escape(pcount_text)}</b>'
+                    f'<small class="sub">{escape(rank_text)}</small></div>'
+                )
+            else:
+                score_rank_html = (
+                    f'<div class="cell-stack"><b>{_fmt_num(row.get("total_score"), 1)}</b>'
+                    f'<small class="sub">{escape(rank_text)} · {escape(pcount_text)}</small></div>'
+                )
+
+            perf_html = f'<div class="cell-stack"><span>{_fmt_pct_span(row.get("r5"))} / {_fmt_pct_span(row.get("r10"))}</span>'
+            if not is_basic:
+                perf_html += (
+                    f'<small class="sub">超额 {_fmt_pct_plain(row.get("r5_excess"))} / '
+                    f'{_fmt_pct_plain(row.get("r10_excess"))}</small>'
+                )
+            perf_html += "</div>"
+
+            trend_text = f'趋势 {_fmt_num(row.get("trend_score"), 0)}'
+            top_metric = (
+                trend_text
+                if is_basic
+                else f'RS {_fmt_num(row.get("rs_score"), 1)} · {trend_text}'
+            )
+            sub_metrics = [f'量比 {_fmt_num(row.get("amount_ratio"), 2)}']
+            if row.get("breadth_score") is not None:
+                sub_metrics.append(f'广度 {_fmt_num(row.get("breadth_score"), 1)}')
+            factor_html = (
+                f'<div class="cell-stack"><span>{escape(top_metric)}</span>'
+                f'<small class="sub">{escape(" · ".join(sub_metrics))}</small></div>'
+            )
+
+            history = (row.get("history") or [])[-10:]
+            trail = "".join(
+                f'<span class="dot {_stage_badge_class(pt["confirmed_stage"])}" '
+                f'title="{escape(str(pt["trade_date"]))} 原始:{escape(str(pt["raw_signal"]))} 确认:{escape(str(pt["confirmed_stage"]))}">'
+                f'{escape(str(pt["trade_date"])[5:])} {escape(str(pt["confirmed_stage"])[:2])}</span>'
+                for pt in history
+            )
+            evidence = "；".join(row.get("stage_evidence") or [])
+            reason = str(row.get("change_reason") or "")
+            note_line = reason if (reason and reason != evidence) else evidence
+            if reason and evidence and evidence not in reason:
+                note_line = f"{reason} · {evidence}"
+            trail_html = (
+                f'<div class="cell-stack">'
+                + (f'<div class="trail">{trail}</div>' if trail else "")
+                + f'<small class="sub">{escape(note_line or "—")}</small></div>'
+            )
+
+            body_rows.append(
+                f'<tr data-roles="{escape(role_attr)}">'
+                f"<td>{idx}</td>"
+                f'<td class="left"><b>{escape(str(row["sector_name"]))}</b><small class="sub">{escape(str(row["sector_id"]))}</small></td>'
+                f'<td><div class="role-list">{role_badges}</div></td>'
+                f"<td>{score_rank_html}</td>"
+                f"<td>{perf_html}</td>"
+                f"<td>{factor_html}</td>"
+                f"<td>{_render_stage_cell(row)}</td>"
+                f'<td class="left">{trail_html}</td>'
+                "</tr>"
+            )
+        body_html = "".join(body_rows)
+
+    col4_head = "上榜 / 排名" if is_basic else "模型分 / 排名"
     return (
-        '<div class="table-wrap"><table class="hs-table"><thead><tr>'
-        "<th>#</th><th>板块/代码</th><th>模型分</th><th>5/10日收益</th><th>5/10日超额</th>"
-        "<th>5日Top20</th><th>RS/趋势</th><th>成交额比</th><th>成分广度</th>"
-        "<th>阶段/起点/持续</th><th>证据与变化理由</th><th>模型/缺项/状态</th>"
-        f"</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
-    )
-
-
-def _render_launch_table(rows: list[dict[str, Any]]) -> str:
-    if not rows:
-        return '<p class="empty-note">当前收盘日无触发“启动”信号的板块。</p>'
-    body = []
-    for idx, row in enumerate(rows, 1):
-        evidence = "；".join(row.get("stage_evidence") or [])
-        missing = "、".join(row.get("missing_factors") or []) or "无"
-        body.append(
-            "<tr>"
-            f"<td>{idx}</td>"
-            f'<td class="left"><b>{escape(str(row["sector_name"]))}</b><small class="sub">{escape(str(row["sector_id"]))}</small></td>'
-            f"<td>{_fmt_num(row.get('current_rank'), 0)}</td>"
-            f"<td>{_fmt_pct(row.get('r5'))} / {_fmt_pct(row.get('r10'))}</td>"
-            f"<td>{_fmt_num(row.get('trend_score'), 0)}</td>"
-            f"<td>{_fmt_num(row.get('amount_ratio'), 2)}</td>"
-            f"<td>{_render_stage_cell(row)}</td>"
-            f'<td class="left">{escape(evidence or "—")}</td>'
-            f'<td class="left"><small class="sub">{escape(str(row.get("model_version", "")))} · 缺项:{escape(missing)}</small></td>'
-            "</tr>"
-        )
-    return (
-        '<div class="table-wrap"><table class="hs-table"><thead><tr>'
-        "<th>#</th><th>板块/代码</th><th>当日排名</th><th>5/10日收益</th><th>趋势</th>"
-        "<th>成交额比</th><th>观察状态</th><th>触发证据</th><th>模型/缺项</th>"
-        f"</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
-    )
-
-
-def _render_lifecycle_table(items: list[dict[str, Any]]) -> str:
-    if not items:
-        return '<p class="empty-note">暂无可展示的生命周期历史记录。</p>'
-    body = []
-    for item in items:
-        latest = item.get("latest") or {}
-        history = item.get("history") or []
-        recent = history[-10:]
-        trail = "".join(
-            f'<span class="dot {_stage_badge_class(pt["confirmed_stage"])}" '
-            f'title="{escape(pt["trade_date"])} 原始:{escape(pt["raw_signal"])} 确认:{escape(pt["confirmed_stage"])}">'
-            f'{escape(pt["trade_date"][5:])}:{escape(pt["confirmed_stage"][:2])}</span>'
-            for pt in recent
-        )
-        start_label = (
-            "起点未知"
-            if latest.get("stage_start_unknown") or not latest.get("stage_start_date")
-            else str(latest.get("stage_start_date"))
-        )
-        dur = latest.get("duration_trading_days")
-        dur_label = f"{dur}个交易日" if dur is not None else f"未知(观测{latest.get('observed_duration_days', 0)}日)"
-        stage_html = _render_stage_cell(latest)
-        body.append(
-            "<tr>"
-            f'<td class="left"><b>{escape(str(item["sector_name"]))}</b><small class="sub">{escape(str(item["sector_id"]))}</small></td>'
-            f"<td>{escape(str(latest.get('raw_signal', '未知')))}</td>"
-            f"<td>{stage_html}</td>"
-            f"<td>{escape(start_label)}</td>"
-            f"<td>{escape(dur_label)}</td>"
-            f'<td class="left"><div class="cell-stack"><span>{escape(str(latest.get("change_reason") or "—"))}</span>'
-            f'<small class="sub">{escape(str(latest.get("status_note") or ""))}</small></div></td>'
-            f'<td class="left"><div class="trail">{trail}</div></td>'
-            "</tr>"
-        )
-    return (
-        '<div class="table-wrap"><table class="hs-table"><thead><tr>'
-        "<th>板块/代码</th><th>当日原始信号</th><th>确认阶段</th><th>阶段起点</th>"
-        "<th>持续交易日数</th><th>最近一次变化理由</th><th>近期阶段轨迹（最多10日）</th>"
-        f"</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
+        f'<div class="model-view {"active" if active else ""}" data-model-view="{table_id}">'
+        f'<div class="filter-bar">{"".join(filter_buttons)}</div>'
+        f'<div class="table-wrap"><table class="hs-table" id="{table_id}"><thead><tr>'
+        f"<th>#</th><th>板块</th><th>类别</th><th>{col4_head}</th>"
+        "<th>5 / 10日表现</th><th>趋势 / 量广</th><th>当前阶段</th><th>近期阶段轨迹与依据</th>"
+        f"</tr></thead><tbody>{body_html}</tbody></table></div></div>"
     )
 
 
@@ -288,104 +350,146 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
     iso = hotspots.get("intraday_isolation") or {}
     bench = hotspots.get("benchmark") or {}
     same_source = hotspots.get("same_source_check")
+    mode = group.get("mode")
+    trade_date = str(group.get("trade_date") or "无")
 
-    rules_text = (
-        f"近5日至少 {params.get('candidate_min_persistence_count', 2)} 次日涨幅Top20 · "
-        f"RS ≥ {params.get('candidate_min_rs_score', 70)} · "
-        f"{'5日及10日超额收益均为正 · ' if params.get('candidate_require_positive_excess', True) else ''}"
-        f"每组最多展示 {params.get('candidate_top_n', 20)} 个 · "
-        f"阶段确认：启动同日观察，其余连续 {params.get('lifecycle_confirmation_days', 2)} 个有效交易日确认（待验证默认值）"
-    )
-
-    gate_status = "通过" if gate.get("passed") else "数据不足"
-    gate_issues = "；".join(gate.get("issues") or [])
-    gate_html = (
-        f'<div class="hs-meta">'
-        f'<span><b>研究状态：</b>{escape(str(hotspots.get("research_status", "研究观察")))} · {escape(str(hotspots.get("replay_label", "当前目录回放")))}</span>'
-        f'<span><b>收盘基准日：</b>{escape(str(group.get("trade_date") or "无"))}</span>'
-        f'<span><b>覆盖门禁：</b>{gate_status}（{gate.get("valid_count", 0)}/{gate.get("expected_count", 0)}，最小覆盖 {((gate.get("min_coverage") or 0) * 100):.1f}%，阈值 {((gate.get("coverage_threshold") or 0.95) * 100):.0f}%）</span>'
-        f'<span><b>基准：</b>{escape(str(bench.get("name") or "未配置（基础观察）"))}</span>'
-        f'<span><b>确认条件：</b>{escape(rules_text)}</span>'
-        + (f'<span class="warn-text"><b>异常原因：</b>{escape(gate_issues)}</span>' if gate_issues else "")
-        + "</div>"
-    )
-
-    iso_html = ""
-    if hotspots.get("report_status") == "intraday":
-        iso_html = (
-            f'<div class="iso-banner"><b>盘中隔离提示</b>'
-            f'{escape(str(iso.get("note") or "盘中仅更新盘中榜，收盘候选榜与阶段历史保持最近收盘批次。"))}</div>'
+    # Compact single-line summary bar
+    summary_items = [
+        f'<span><b>收盘基准</b> {escape(trade_date)}{"（盘中已隔离）" if hotspots.get("report_status") == "intraday" else ""}</span>',
+        f'<span><b>覆盖</b> {gate.get("valid_count", 0)}/{gate.get("expected_count", 0)} ({"通过" if gate.get("passed") else "不足"})</span>',
+    ]
+    if mode == "basic_observation":
+        summary_items.append('<span><b>模式</b> 基础观察（缺基准 · 确认候选 0）</span>')
+    elif mode == "scored":
+        light_cnt = ((group.get("models") or {}).get("light_v1") or {}).get("confirmed_count", 0)
+        summary_items.append(
+            f'<span><b>基准</b> {escape(str(bench.get("name") or "已配置"))} · light_v1 候选 {light_cnt}</span>'
         )
-
-    same_source_html = ""
     if isinstance(same_source, Mapping):
         ss_group = (same_source.get("groups") or {}).get(type_name)
         if ss_group:
             bar_chk = ss_group.get("vs_next_historical_bar") or {}
             pre_chk = ss_group.get("vs_next_catalog_pre_close") or {}
-            same_source_html = (
-                f'<div class="ss-banner"><b>同源检查（{escape(str(same_source.get("trade_date", "")))}）</b>'
-                f'对照下一批次历史日线：{bar_chk.get("matched", 0)}/{bar_chk.get("checked", 0)} 一致'
-                f'（差异 {bar_chk.get("mismatched", 0)}，最大相对差 {bar_chk.get("max_rel_diff", 0):.6f}）；'
-                f'对照下一批次目录 pre_close：{pre_chk.get("matched", 0)}/{pre_chk.get("checked", 0)} 一致'
-                f'（差异 {pre_chk.get("mismatched", 0)}）。'
-                f'{escape(str(same_source.get("disclosure", "")))}</div>'
+            ok = bar_chk.get("mismatched", 0) == 0 and pre_chk.get("mismatched", 0) == 0
+            summary_items.append(
+                f'<span><b>同源校验</b> {"一致" if ok else "存在差异"} ({bar_chk.get("matched", 0)}/{bar_chk.get("checked", 0)})</span>'
             )
+    summary_items.append(
+        f'<span>{escape(str(hotspots.get("research_status", "研究观察")))} · {escape(str(hotspots.get("replay_label", "当前目录回放")))}</span>'
+    )
 
-    parts = [f'<div class="hotspots-block"><h2>收盘候选榜与生命周期（{escape(str(group.get("label", type_name)))}）</h2>', iso_html, gate_html, same_source_html]
+    # Collapsible detail panel for full auditability without clutter
+    detail_lines = [
+        f"<li><b>筛选与确认条件（待验证默认值）：</b>近5日至少 {params.get('candidate_min_persistence_count', 2)} 次日涨幅Top20，"
+        f"RS ≥ {params.get('candidate_min_rs_score', 70)}，"
+        f"{'5日及10日超额收益均为正，' if params.get('candidate_require_positive_excess', True) else ''}"
+        f"每组最多 {params.get('candidate_top_n', 20)} 个；阶段确认：启动同日观察，其余连续 {params.get('lifecycle_confirmation_days', 2)} 个有效交易日确认。</li>",
+        f"<li><b>覆盖率门禁：</b>有效 {gate.get('valid_count', 0)}/{gate.get('expected_count', 0)}，"
+        f"窗口最小覆盖 {((gate.get('min_coverage') or 0) * 100):.1f}%（阈值 {((gate.get('coverage_threshold') or 0.95) * 100):.0f}%）。</li>",
+    ]
+    if hotspots.get("report_status") == "intraday":
+        detail_lines.append(
+            f"<li><b>盘中隔离：</b>{escape(str(iso.get('note') or '盘中仅更新盘中榜，收盘候选与阶段历史保持最近收盘批次。'))}</li>"
+        )
+    if mode == "basic_observation":
+        detail_lines.append(
+            "<li><b>基础观察说明：</b>未配置基准 CSV，仅展示绝对收益、5日上榜持续性与趋势，不产出 light_v1/full_v1 分数，不计入确认候选数；缺成分广度与成交额校验，不启用 full_v1。</li>"
+        )
+    elif mode == "scored":
+        full_block = (group.get("models") or {}).get("full_v1") or {}
+        if not full_block.get("enabled"):
+            detail_lines.append(
+                f"<li><b>full_v1 状态：</b>未启用（{escape(str(full_block.get('reason') or '待校验成交额与成分广度'))}）。</li>"
+            )
+    if isinstance(same_source, Mapping):
+        ss_group = (same_source.get("groups") or {}).get(type_name)
+        if ss_group:
+            bar_chk = ss_group.get("vs_next_historical_bar") or {}
+            pre_chk = ss_group.get("vs_next_catalog_pre_close") or {}
+            detail_lines.append(
+                f"<li><b>同源检查（{escape(str(same_source.get('trade_date', '')))}）：</b>"
+                f"历史日线 {bar_chk.get('matched', 0)}/{bar_chk.get('checked', 0)} 一致（最大相对差 {bar_chk.get('max_rel_diff', 0):.6f}），"
+                f"目录 pre_close {pre_chk.get('matched', 0)}/{pre_chk.get('checked', 0)} 一致。"
+                f"{escape(str(same_source.get('disclosure', '')))}</li>"
+            )
+    if hotspots.get("research_note"):
+        detail_lines.append(f"<li><b>研究标签：</b>{escape(str(hotspots['research_note']))}</li>")
 
-    mode = group.get("mode")
+    stage_chips = "".join(
+        f'<span class="badge {_stage_badge_class(st)}">{escape(st)} {cnt}</span>'
+        for st, cnt in (group.get("stage_summary") or {}).items()
+    )
+    lc_dates = group.get("lifecycle_dates") or []
+    span_note = f"{lc_dates[0]}–{lc_dates[-1]}" if lc_dates else ""
+
+    header_html = (
+        f'<div class="hotspots-block">'
+        f'<div class="hs-head"><h2>收盘热点与生命周期（{escape(str(group.get("label", type_name)))}）</h2>'
+        f'<div class="stage-chips">{stage_chips}</div></div>'
+        f'<div class="hs-summary">{"".join(summary_items)}'
+        f'<details class="hs-details"><summary>口径与校验明细{(" · " + escape(span_note)) if span_note else ""}</summary>'
+        f'<ul>{"".join(detail_lines)}</ul></details></div>'
+    )
+
     if mode == "insufficient_data":
-        parts.append(
-            f'<div class="warn-box"><b>该组数据不足</b>分母：{gate.get("expected_count", 0)}，'
+        issues = "；".join(gate.get("issues") or []) or "未通过覆盖率或收盘口径门禁"
+        return (
+            header_html
+            + f'<div class="warn-box"><b>该组数据不足</b>分母：{gate.get("expected_count", 0)}，'
             f'有效数：{gate.get("valid_count", 0)}，采集完成：{escape(str(gate.get("collection_finished_at") or "未知"))}。'
-            f'原因：{escape(gate_issues or "未通过覆盖率或收盘口径门禁")}。</div>'
-        )
-    elif mode == "basic_observation":
-        basic = group.get("basic_observation") or {}
-        parts.append(
-            f'<h3>基础观察（缺基准 · 不计入确认候选数：0）</h3>'
-            f'<p class="sub-note">{escape(str(basic.get("note") or ""))}</p>'
-            f'{_render_candidate_table(basic.get("rows") or [], is_basic=True)}'
-        )
-    else:
-        models = group.get("models") or {}
-        light = models.get("light_v1") or {}
-        full = models.get("full_v1") or {}
-        parts.append(
-            f'<h3>收盘持续候选榜 · light_v1（已确认 {light.get("confirmed_count", 0)} 个，展示 {light.get("displayed_count", 0)} 个）</h3>'
-            f'{_render_candidate_table(light.get("confirmed_candidates") or [], is_basic=False)}'
-        )
-        if full.get("enabled"):
-            parts.append(
-                f'<h3>收盘持续候选榜 · full_v1（已确认 {full.get("confirmed_count", 0)} 个，展示 {full.get("displayed_count", 0)} 个）</h3>'
-                f'{_render_candidate_table(full.get("confirmed_candidates") or [], is_basic=False)}'
-            )
-        else:
-            parts.append(
-                f'<div class="muted-box"><b>full_v1 模型状态：</b>未启用（{escape(str(full.get("reason") or "待校验成交额与成分广度"))}）。</div>'
-            )
-
-    if mode != "insufficient_data":
-        launch = group.get("launch_signals") or []
-        parts.append(
-            f'<h3>启动信号（与持续候选分开展示 · 同日进入观察 · 共 {len(launch)} 个）</h3>'
-            f'{_render_launch_table(launch)}'
-        )
-        summary_chips = " ".join(
-            f'<span class="badge {_stage_badge_class(st)}">{escape(st)} {cnt}</span>'
-            for st, cnt in (group.get("stage_summary") or {}).items()
-        )
-        lc_dates = group.get("lifecycle_dates") or []
-        date_span = f"{lc_dates[0]} 至 {lc_dates[-1]}（共 {len(lc_dates)} 个交易日）" if lc_dates else "无"
-        parts.append(
-            f'<h3>生命周期阶段历史（{escape(date_span)}）</h3>'
-            f'<div class="stage-chips">{summary_chips}</div>'
-            f'{_render_lifecycle_table(group.get("lifecycle_history") or [])}'
+            f'原因：{escape(issues)}。</div></div>'
         )
 
-    parts.append("</div>")
-    return "".join(parts)
+    if mode == "basic_observation":
+        rows = group.get("unified_rows")
+        if rows is None:
+            rows = _merge_unified_rows_fallback(group, model_key=None)
+        table_html = _render_unified_table(
+            rows,
+            table_id=f"hs-{type_name}-basic",
+            is_basic=True,
+            primary_role="basic",
+            primary_label="基础观察",
+            active=True,
+        )
+        return header_html + table_html + "</div>"
+
+    models = group.get("models") or {}
+    light = models.get("light_v1") or {}
+    full = models.get("full_v1") or {}
+    light_rows = light.get("unified_rows")
+    if light_rows is None:
+        light_rows = _merge_unified_rows_fallback(group, model_key="light_v1")
+
+    model_switch_html = ""
+    tables_html = _render_unified_table(
+        light_rows,
+        table_id=f"hs-{type_name}-light_v1",
+        is_basic=False,
+        primary_role="candidate",
+        primary_label="持续候选",
+        active=True,
+    )
+    if full.get("enabled"):
+        full_rows = full.get("unified_rows")
+        if full_rows is None:
+            full_rows = _merge_unified_rows_fallback(group, model_key="full_v1")
+        model_switch_html = (
+            f'<div class="model-switch" data-group="{type_name}">'
+            f'<button type="button" class="pill active" data-model-target="hs-{type_name}-light_v1">light_v1 ({light.get("confirmed_count", 0)})</button>'
+            f'<button type="button" class="pill" data-model-target="hs-{type_name}-full_v1">full_v1 ({full.get("confirmed_count", 0)})</button>'
+            "</div>"
+        )
+        tables_html += _render_unified_table(
+            full_rows,
+            table_id=f"hs-{type_name}-full_v1",
+            is_basic=False,
+            primary_role="candidate",
+            primary_label="持续候选",
+            active=False,
+        )
+
+    return header_html + model_switch_html + tables_html + "</div>"
 
 
 def render_report(
@@ -472,29 +576,36 @@ def render_report(
 <style>
 :root{{--ink:#172033;--muted:#6c7485;--line:#e8eaf0;--bg:#f6f7fb;--card:#fff;--red:#d43d3d;--green:#16865a;}}
 *{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}}
-main{{max-width:1440px;margin:auto;padding:32px 24px 56px}} h1{{margin:0 0 6px;font-size:28px}} h2{{margin:28px 0 12px;font-size:20px}} h3{{margin:18px 0 8px;font-size:15px}} .subtitle{{color:var(--muted);margin:0 0 22px}}
+main{{max-width:1440px;margin:auto;padding:32px 24px 56px}} h1{{margin:0 0 6px;font-size:28px}} h2{{margin:0;font-size:19px}} .subtitle{{color:var(--muted);margin:0 0 22px}}
 .notice{{background:#fff8e8;border:1px solid #f0d99c;border-radius:12px;padding:14px 16px;margin:0 0 20px}} .notice b{{display:block;margin-bottom:4px}}
-.tabs{{display:flex;gap:8px;margin-bottom:14px}} button{{border:1px solid var(--line);background:#fff;border-radius:9px;padding:9px 18px;cursor:pointer;color:var(--ink)}} button.active{{background:#172033;color:#fff}}
+.tabs{{display:flex;gap:8px;margin-bottom:14px}} .tabs button{{border:1px solid var(--line);background:#fff;border-radius:9px;padding:9px 18px;cursor:pointer;color:var(--ink)}} .tabs button.active{{background:#172033;color:#fff}}
 .panel{{display:none}} .panel.active{{display:block}} .metrics{{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));gap:10px;margin-bottom:14px}}
 .metric{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}} .metric span,.metric small{{display:block;color:var(--muted)}} .metric strong{{font-size:18px}}
 .table-wrap{{overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:14px}} table{{border-collapse:separate;border-spacing:0;width:100%;min-width:900px}} th,td{{border-bottom:1px solid var(--line);padding:9px 11px;text-align:center}}
 thead th{{position:sticky;top:0;background:#f1f3f7;z-index:1}} th:first-child{{position:sticky;left:0;background:#f1f3f7;z-index:2;width:58px}} tbody tr:last-child th,tbody tr:last-child td{{border-bottom:0}}
 thead em{{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;background:#fff0d0;color:#9a6500;font-size:11px;font-style:normal}}
-.sector{{display:flex;flex-direction:column;min-width:125px}} .sector b{{font-weight:600}} .sector span{{font-variant-numeric:tabular-nums}} .sector small{{color:#9a9fab}} .up span{{color:var(--red)}} .down span{{color:var(--green)}} .flat span{{color:var(--muted)}} .empty{{color:#bbc0ca}}
-.hotspots-block{{margin-top:24px;padding-top:10px;border-top:2px solid var(--line)}}
-.hs-meta{{display:flex;flex-wrap:wrap;gap:10px 18px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px;font-size:13px}}
-.iso-banner,.ss-banner,.warn-box,.muted-box{{border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:13px}}
-.iso-banner{{background:#eef6ff;border:1px solid #bfd9fa}} .ss-banner{{background:#f4f7fb;border:1px solid #d5dfec}}
-.warn-box{{background:#fff1f0;border:1px solid #f5b9b4;color:#8f1d18}} .muted-box{{background:#f8f9fc;border:1px solid var(--line);color:var(--muted)}}
-.iso-banner b,.ss-banner b,.warn-box b{{margin-right:6px}}
-.hs-table td.left{{text-align:left}} .hs-table th:first-child{{position:static;width:auto}}
-.cell-stack{{display:flex;flex-direction:column;gap:2px}} .sub{{color:var(--muted);font-size:12px}} .sub-note,.empty-note{{color:var(--muted);font-size:13px;margin:4px 0 10px}}
+.sector{{display:flex;flex-direction:column;min-width:125px}} .sector b{{font-weight:600}} .sector span{{font-variant-numeric:tabular-nums}} .sector small{{color:#9a9fab}} .up span,.up-txt{{color:var(--red)}} .down span,.down-txt{{color:var(--green)}} .flat span,.flat-txt{{color:var(--muted)}} .empty{{color:#bbc0ca}}
+.hotspots-block{{margin-top:26px;padding-top:18px;border-top:2px solid var(--line)}}
+.hs-head{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}}
+.hs-summary{{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:13px}}
+.hs-summary b{{color:var(--muted);font-weight:500;margin-right:3px}}
+.hs-details{{width:100%;margin-top:2px;font-size:12px;color:var(--muted)}} .hs-details summary{{cursor:pointer;color:#334155;font-weight:500}} .hs-details ul{{margin:6px 0 0;padding-left:18px}} .hs-details li{{margin:3px 0}}
+.filter-bar,.model-switch{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}}
+.pill{{border:1px solid var(--line);background:#fff;border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer;color:var(--ink)}} .pill.active{{background:#172033;border-color:#172033;color:#fff}}
+.model-view{{display:none}} .model-view.active{{display:block}}
+.warn-box{{background:#fff1f0;border:1px solid #f5b9b4;color:#8f1d18;border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:13px}} .warn-box b{{margin-right:6px}}
+.hs-table{{min-width:1040px}} .hs-table td.left{{text-align:left}} .hs-table th:first-child{{position:static;width:42px}} .hs-table td{{vertical-align:middle;font-variant-numeric:tabular-nums}}
+.cell-stack{{display:flex;flex-direction:column;gap:2px}} .sub{{color:var(--muted);font-size:12px}} .empty-note{{color:var(--muted);font-size:13px;padding:18px}}
 .warn-text{{color:#b45309}}
+.role-list{{display:flex;flex-wrap:wrap;justify-content:center;gap:4px}}
+.role{{display:inline-block;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap}}
+.role-cand{{background:#fee2e2;color:#b91c1c}} .role-basic{{background:#eef2ff;color:#3730a3}} .role-launch{{background:#e0f2fe;color:#0369a1}} .role-life{{background:#f1f5f9;color:#475569}}
 .badge{{display:inline-block;padding:2px 7px;border-radius:999px;font-size:12px;font-weight:600;width:fit-content}}
 .st-launch{{background:#e0f2fe;color:#0369a1}} .st-ferment{{background:#fee2e2;color:#b91c1c}} .st-climax{{background:#fef3c7;color:#b45309}}
 .st-diverge{{background:#f3e8ff;color:#7e22ce}} .st-fade{{background:#dcfce7;color:#15803d}} .st-normal{{background:#f1f5f9;color:#475569}} .st-unknown{{background:#e2e8f0;color:#64748b}}
-.stage-chips{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}}
-.trail{{display:flex;flex-wrap:wrap;gap:4px}} .dot{{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;white-space:nowrap}}
+.stage-chips{{display:flex;flex-wrap:wrap;gap:6px}}
+.trail{{display:flex;flex-wrap:wrap;gap:3px;margin-bottom:2px}} .dot{{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;white-space:nowrap}}
+tr.hidden{{display:none}}
 footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:700px){{main{{padding:20px 12px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>
 <h1>A股五日热点轮动（{status_label}）</h1><p class="subtitle">{subtitle}</p>
@@ -502,7 +613,34 @@ footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:700
 <div class="tabs"><button class="active" data-target="GN">概念板块</button><button data-target="HY">行业板块</button></div>
 {"".join(sections)}
 <footer>报告状态：{status_label} · 生成时间：{format_time(generated_at)}{" · " + collection_note if collection_note else ""} · {escape(source_note)}{hotspot_footer}</footer>
-</main><script>document.querySelectorAll('button[data-target]').forEach(b=>b.addEventListener('click',()=>{{document.querySelectorAll('button').forEach(x=>x.classList.remove('active'));document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.getElementById('panel-'+b.dataset.target).classList.add('active')}}));</script></body></html>"""
+</main><script>
+document.querySelectorAll('.tabs button[data-target]').forEach(b=>b.addEventListener('click',()=>{{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  document.getElementById('panel-'+b.dataset.target).classList.add('active');
+}}));
+document.querySelectorAll('.filter-bar button[data-filter]').forEach(b=>b.addEventListener('click',()=>{{
+  const bar=b.closest('.filter-bar');
+  bar.querySelectorAll('button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  const filter=b.dataset.filter;
+  const rows=document.querySelectorAll('#'+b.dataset.table+' tbody tr[data-roles]');
+  let idx=1;
+  rows.forEach(tr=>{{
+    const roles=(tr.dataset.roles||'').split(' ');
+    const show=filter==='all'||roles.includes(filter);
+    tr.classList.toggle('hidden',!show);
+    if(show){{tr.firstElementChild.textContent=idx++;}}
+  }});
+}}));
+document.querySelectorAll('.model-switch button[data-model-target]').forEach(b=>b.addEventListener('click',()=>{{
+  const wrap=b.closest('.hotspots-block');
+  b.closest('.model-switch').querySelectorAll('button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  wrap.querySelectorAll('.model-view').forEach(v=>v.classList.toggle('active',v.dataset.modelView===b.dataset.modelTarget));
+}}));
+</script></body></html>"""
 
 
 def generate_report(
