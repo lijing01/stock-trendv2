@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'select'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -44,6 +44,12 @@ def main(argv=None):
             p.add_argument('--raw-dir', type=Path, help='可选；保存当日点时成分股原始 JSON 快照目录')
             p.add_argument('--max-sectors', type=int, help='可选；仅调试用，限制每类采集板块数量')
             p.add_argument('--allow-intraday-probe', action='store_true', help='仅调试用，允许 16:00 前探测采集')
+        if command == 'benchmark-sync':
+            p.add_argument('--code', default='000300', help='宽基指数代码（默认 000300 沪深300）')
+            p.add_argument('--market', type=int, choices=[0, 1], default=1, help='市场代码（1=上交所，0=深交所；000300 用 1）')
+            p.add_argument('--bars', type=int, default=120, help='拉取日线根数（默认 120）')
+            p.add_argument('--output', type=Path, default=Path('data/benchmark_csi300.csv'), help='输出 CSV 路径')
+            p.add_argument('--allow-intraday', action='store_true', help='允许包含当日未过 16:00 的盘中条（仅调试用）')
         if command == 'select':
             p.add_argument('--end', type=date.fromisoformat, default=datetime.now(SHANGHAI).date())
             p.add_argument('--calendar', type=Path, required=True, help='含 trade_date 列的交易日 CSV')
@@ -57,6 +63,20 @@ def main(argv=None):
     if args.command == 'probe':
         from .providers.probe import probe
         probe(args.source)
+        return
+    if args.command == 'benchmark-sync':
+        from .services.benchmark_sync import sync_benchmark_csv
+        try:
+            result = sync_benchmark_csv(
+                args.output,
+                code=args.code,
+                market=args.market,
+                bars=args.bars,
+                allow_intraday=args.allow_intraday,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.command in ('sync', 'rank') and (args.days < 1 or (args.start and args.start > args.end)):
         parser.error('日期范围或 days 无效')
@@ -139,11 +159,35 @@ def _aware_datetime(value, field):
     return parsed.astimezone(SHANGHAI)
 
 
+def _is_missing(value):
+    if value is None or (isinstance(value, str) and value == ''):
+        return True
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    try:
+        import pandas as pd
+        return bool(pd.isna(value))
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
 def _optional_float(value):
-    if value in (None, ''):
+    if _is_missing(value):
         return None
     parsed = float(value)
     return parsed if math.isfinite(parsed) else None
+
+
+def _optional_int(value):
+    if _is_missing(value):
+        return None
+    return int(value)
+
+
+def _optional_bool(value):
+    if _is_missing(value):
+        return None
+    return bool(value)
 
 
 def _run_heat(repo, args, cfg, parser):
@@ -355,10 +399,13 @@ def _df_to_stock_bars(frame):
     for row in frame.itertuples():
         day = row.trade_date.date() if hasattr(row.trade_date, 'date') else row.trade_date
         list_dt = getattr(row, 'list_date', None)
-        if list_dt is not None and hasattr(list_dt, 'date'):
+        if _is_missing(list_dt):
+            list_dt = None
+        elif hasattr(list_dt, 'date'):
             list_dt = list_dt.date()
         elif str(list_dt) in ('None', 'NaT', 'nan', ''):
             list_dt = None
+        stock_name = None if _is_missing(row.stock_name) or str(row.stock_name) in ('None', 'nan', '<NA>') else str(row.stock_name)
         bar = StockDailyBar(
             stock_code=str(row.stock_code),
             trade_date=day,
@@ -370,12 +417,12 @@ def _df_to_stock_bars(frame):
             volume=_optional_float(row.volume),
             amount=_optional_float(row.amount),
             pct_change=_optional_float(row.pct_change),
-            stock_name=None if str(row.stock_name) in ('None', 'nan') else str(row.stock_name),
-            market=None if row.market is None or row.market != row.market else int(row.market),
-            is_st=None if row.is_st is None or row.is_st != row.is_st else bool(row.is_st),
-            is_suspended=None if row.is_suspended is None or row.is_suspended != row.is_suspended else bool(row.is_suspended),
-            is_limit_up=None if row.is_limit_up is None or row.is_limit_up != row.is_limit_up else bool(row.is_limit_up),
-            is_limit_down=None if row.is_limit_down is None or row.is_limit_down != row.is_limit_down else bool(row.is_limit_down),
+            stock_name=stock_name,
+            market=_optional_int(row.market),
+            is_st=_optional_bool(row.is_st),
+            is_suspended=_optional_bool(row.is_suspended),
+            is_limit_up=_optional_bool(row.is_limit_up),
+            is_limit_down=_optional_bool(row.is_limit_down),
             list_date=list_dt,
         )
         mapping.setdefault(str(row.stock_code), []).append(bar)
