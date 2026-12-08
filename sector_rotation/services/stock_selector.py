@@ -747,6 +747,7 @@ def build_dual_sector_selection(
         "report_status": "close",
         "pit_status": pit_status,
         "replay_warning": replay_warning,
+        "readiness_note": None,
         "research_status": "研究观察",
         "research_note": (
             "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
@@ -777,8 +778,243 @@ def build_dual_sector_selection(
             "candidate_stock_count": len(candidate_rows),
             "quadrant_labels": dict(QUADRANT_LABELS),
         },
+        "concept_leaders": [sc.to_dict() for sc in concept_scores[: cfg.concept_top_n]],
         "concept_clusters": top_clusters_out,
         "industry_leaders": industry_leaders_out,
         "weight_distorted_sectors": distorted_sectors,
         "candidate_stocks": candidate_rows,
     }
+
+
+def load_selection_json(
+    path: Any,
+    *,
+    max_trade_date: date | None = None,
+) -> dict[str, Any]:
+    """Load and validate a close-confirmed M2 selection JSON payload."""
+    import json
+    from pathlib import Path
+
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != 1
+        or payload.get("report_status") != "close"
+        or not payload.get("trade_date")
+    ):
+        raise ValueError("选股 JSON 必须为 schema_version=1 且 report_status='close' 的已确认收盘结果")
+    trade_day = date.fromisoformat(str(payload["trade_date"]))
+    if max_trade_date is not None and trade_day > max_trade_date:
+        raise ValueError(
+            f"选股 JSON 日期 {trade_day.isoformat()} 晚于允许的收盘基准日 {max_trade_date.isoformat()}"
+        )
+    return payload
+
+
+def _readiness_only_payload(
+    *,
+    trade_date: date | None,
+    pit_status: str,
+    readiness_note: str,
+    cfg: Config,
+    known_at: datetime | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "trade_date": trade_date.isoformat() if trade_date else None,
+        "known_at": known_at.astimezone(SHANGHAI).isoformat() if known_at else None,
+        "report_status": "close",
+        "pit_status": pit_status,
+        "replay_warning": None,
+        "readiness_note": readiness_note,
+        "research_status": "研究观察",
+        "research_note": (
+            "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
+            "未经 M3 独立留出期 V0–V5 消融回测验证前，维持研究观察标签；"
+            "本列表仅做选股范围过滤，不构成买卖建议。"
+        ),
+        "models": {
+            "concept_model": "unscored_pending_data",
+            "industry_model": "unscored_pending_data",
+        },
+        "parameters": cfg.selection_parameters(),
+        "clustering": {
+            "status": "clustering_unavailable",
+            "cluster_threshold": cfg.jaccard_cluster_threshold,
+            "linked_threshold": cfg.jaccard_linked_threshold,
+            "cluster_count": 0,
+            "note": readiness_note,
+        },
+        "resonance_summary": {
+            "trade_date": trade_date.isoformat() if trade_date else None,
+            "market_climax_ratio": None,
+            "market_overheated": False,
+            "quadrant_counts": {key: 0 for key in QUADRANT_LABELS},
+            "window_counts": {},
+            "pit_status": pit_status,
+        },
+        "stock_screen_diagnostics": {
+            "total_stocks": 0,
+            "tradable_count": 0,
+            "liquidity_cutoff_20d_amount": None,
+            "excluded_counts": {},
+            "layer1_passed_count": 0,
+        },
+        "summary": {
+            "concept_scored_count": 0,
+            "industry_scored_count": 0,
+            "dedup_cluster_count": 0,
+            "industry_leader_count": 0,
+            "weight_distorted_count": 0,
+            "dual_resonance_stock_count": 0,
+            "candidate_stock_count": 0,
+            "quadrant_labels": dict(QUADRANT_LABELS),
+        },
+        "concept_leaders": [],
+        "concept_clusters": [],
+        "industry_leaders": [],
+        "weight_distorted_sectors": [],
+        "candidate_stocks": [],
+    }
+
+
+def resolve_selection_for_report(
+    raw_dir: Any,
+    trading_days: Sequence[date],
+    *,
+    as_of: date,
+    report_status: str = "close",
+    selection_path: Any | None = None,
+    db_path: Any | None = None,
+    benchmark_path: Any | None = None,
+    allow_static_members_replay: bool = False,
+    known_at: datetime | None = None,
+    config: Config | None = None,
+    source: str = "tdx",
+) -> dict[str, Any]:
+    """Build or load a close-confirmed M1/M2 selection payload for HTML report embedding.
+
+    Strictly isolates intraday data: when report_status == 'intraday', only uses
+    the latest confirmed closing day strictly before as_of.
+    """
+    from pathlib import Path
+    from .hotspots import load_benchmark_csv, load_tdx_probe_series
+
+    cfg = config or Config()
+    calendar = sorted(set(trading_days))
+    close_day = (
+        as_of
+        if report_status == "close" and as_of in calendar
+        else max((d for d in calendar if d < as_of), default=None)
+    )
+
+    if selection_path is not None and Path(selection_path).is_file():
+        return load_selection_json(selection_path, max_trade_date=close_day)
+
+    if close_day is None:
+        return _readiness_only_payload(
+            trade_date=None,
+            pit_status="insufficient_history",
+            readiness_note="交易日历缺少已收盘交易日，暂无法生成双板块共振选股池。",
+            cfg=cfg,
+            known_at=known_at,
+        )
+
+    close_calendar = [d for d in calendar if d <= close_day]
+    if len(close_calendar) < 23:
+        return _readiness_only_payload(
+            trade_date=close_day,
+            pit_status="insufficient_history",
+            readiness_note=f"截至 {close_day.isoformat()} 仅 {len(close_calendar)} 个交易日（至少需要 23 个交易日），暂无法生成双板块共振选股池。",
+            cfg=cfg,
+            known_at=known_at,
+        )
+
+    resolved_db = Path(db_path) if db_path is not None else Path(cfg.db_path)
+    c_members: dict[str, list[str]] = {}
+    i_members: dict[str, list[str]] = {}
+    stock_bars: dict[str, list[StockDailyBar]] = {}
+    pit_status = "missing_pit_members"
+
+    if resolved_db.is_file():
+        from ..cli import _df_to_members_map, _df_to_stock_bars
+        from ..storage.repository import SectorRepository
+
+        repo = SectorRepository(resolved_db, read_only=True)
+        try:
+            c_df, c_pit = repo.sector_members_on_date(
+                source, "concept", close_day, as_of=known_at,
+                allow_static_members_replay=allow_static_members_replay,
+            )
+            i_df, i_pit = repo.sector_members_on_date(
+                source, "industry", close_day, as_of=known_at,
+                allow_static_members_replay=allow_static_members_replay,
+            )
+            if c_pit != "missing_pit_members" and i_pit != "missing_pit_members":
+                c_members = _df_to_members_map(c_df)
+                i_members = _df_to_members_map(i_df)
+                pit_status = (
+                    "static_members_replay"
+                    if "static_members_replay" in (c_pit, i_pit)
+                    else "pit_exact"
+                )
+                stock_window = close_calendar[-max(cfg.stock_min_listing_bars, 65):]
+                stock_df = repo.stock_daily_history(source, stock_window, as_of=known_at)
+                stock_bars = _df_to_stock_bars(stock_df)
+        finally:
+            repo.close()
+
+    resolved_bench = Path(benchmark_path) if benchmark_path is not None else (
+        Path(cfg.benchmark_csv) if cfg.benchmark_csv else None
+    )
+    if resolved_bench is None or not resolved_bench.is_file():
+        missing_parts = ["宽基基准 CSV（--benchmark）"]
+        if pit_status == "missing_pit_members":
+            missing_parts.append(f"{close_day.isoformat()} 点时板块成分股快照与个股日线（members-sync）")
+        return _readiness_only_payload(
+            trade_date=close_day,
+            pit_status=pit_status,
+            readiness_note=(
+                f"当前缺少 {' 及 '.join(missing_parts)}，尚未生成双板块评分与强势选股池；"
+                "请在 16:00 盘后执行 `python -m sector_rotation.cli members-sync` 并配置 `--benchmark`。"
+            ),
+            cfg=cfg,
+            known_at=known_at,
+        )
+
+    raw_path = Path(raw_dir)
+    if not (raw_path / "catalog_GN.json").is_file() or not (raw_path / "catalog_HY.json").is_file():
+        return _readiness_only_payload(
+            trade_date=close_day,
+            pit_status=pit_status,
+            readiness_note="原始目录缺少 GN/HY 板块目录与日线，暂无法生成双板块共振选股池。",
+            cfg=cfg,
+            known_at=known_at,
+        )
+
+    _, _, series_by_type, _ = load_tdx_probe_series(
+        raw_path, close_calendar, as_of=close_day, include_as_of=True, source=source
+    )
+    benchmark = load_benchmark_csv(resolved_bench, known_at=known_at)
+    payload = build_dual_sector_selection(
+        trade_date=close_day,
+        trading_days=close_calendar,
+        concept_series=series_by_type["GN"],
+        industry_series=series_by_type["HY"],
+        benchmark=benchmark,
+        concept_members=c_members,
+        industry_members=i_members,
+        stock_bars_by_code=stock_bars,
+        config=cfg,
+        pit_status=pit_status,
+        known_at=known_at,
+        report_status="close",
+        source=source,
+    )
+    if pit_status == "missing_pit_members":
+        payload["readiness_note"] = (
+            f"缺少 {close_day.isoformat()} 点时成分股快照与个股日线（严禁静默使用当前成分股回填），"
+            "当前仅输出纯指数轻量版双板块排名（concept_light_v1 / industry_light_v1）；"
+            "盘后执行 `members-sync` 后将自动解锁 Jaccard 去重聚类、权重失真校验与四象限强势股观察池。"
+        )
+    return payload

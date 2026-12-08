@@ -496,3 +496,131 @@ def test_cli_select_enforces_pit_and_explicit_static_replay_flag(tmp_path, monke
     assert saved["replay_warning"] is not None
     assert saved["models"]["concept_model"] == "concept_light_v1"
 
+
+def test_rotation_report_and_runner_embed_selection_and_isolate_intraday(tmp_path):
+    from sector_rotation.services import rotation_report, rotation_runner
+
+    days = _days(30, start=date(2026, 11, 1))
+    close_day = days[-2]
+    intraday_day = days[-1]
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    catalog = [{"code": "GN1", "name": "AI算力"}, {"code": "GN2", "name": "弱概念"}]
+    hy_catalog = [{"code": "HY1", "name": "通信设备"}, {"code": "HY2", "name": "弱行业"}]
+    (raw / "catalog_GN.json").write_text(json.dumps(catalog), encoding="utf-8")
+    (raw / "catalog_HY.json").write_text(json.dumps(hy_catalog), encoding="utf-8")
+    for kind, items in (("GN", catalog), ("HY", hy_catalog)):
+        for idx, item in enumerate(items):
+            bars = [
+                {
+                    "datetime": f"{d.isoformat()}T00:00:00",
+                    "close": 100.0 + (2.0 if idx == 0 else 0.2) * i,
+                    "amount": 200.0 if i >= 27 else 100.0,
+                }
+                for i, d in enumerate(days)
+            ]
+            (raw / f"bars_{kind}_{item['code']}.json").write_text(json.dumps(bars), encoding="utf-8")
+
+    cal_json = tmp_path / "calendar.json"
+    cal_json.write_text(json.dumps({"trading_dates": [d.isoformat() for d in days]}), encoding="utf-8")
+
+    # 1. Run rotation_report.main without benchmark/db -> renders M1/M2 readiness banner cleanly
+    html_readiness = tmp_path / "report_readiness.html"
+    rotation_report.main([
+        "--raw", str(raw),
+        "--calendar", str(cal_json),
+        "--as-of", close_day.isoformat(),
+        "--report-status", "close",
+        "--output", str(html_readiness),
+    ])
+    html_text = html_readiness.read_text(encoding="utf-8")
+    assert "dual-sector-selection" in html_text
+    assert "M1/M2 数据就绪提示" in html_text
+    assert (tmp_path / "report_readiness-selection.json").is_file()
+
+    # 2. Run rotation_report.main with precomputed close selection JSON -> renders candidate table
+    sel_json = tmp_path / "close_sel.json"
+    sel_payload = {
+        "schema_version": 1,
+        "trade_date": close_day.isoformat(),
+        "report_status": "close",
+        "pit_status": "pit_exact",
+        "research_status": "研究观察",
+        "research_note": "V1 初始假设",
+        "models": {"concept_model": "concept_heat_v1", "industry_model": "industry_strength_v1"},
+        "resonance_summary": {"quadrant_counts": {"dual_resonance": 1, "concept_only": 0, "industry_only": 0, "both_weak": 0}},
+        "summary": {"dedup_cluster_count": 1, "industry_leader_count": 1, "candidate_stock_count": 1},
+        "concept_clusters": [{"representative_name": "AI算力", "member_concept_count": 2, "confirmed_stage": "发酵"}],
+        "industry_leaders": [{"sector_name": "通信设备", "total_score": 88.0}],
+        "weight_distorted_sectors": [],
+        "candidate_stocks": [{
+            "rank": 1, "stock_code": "600001", "stock_name": "共振龙头",
+            "composite_score": 89.2, "concept_score": 92.0, "industry_score": 85.0,
+            "cluster_name": "AI算力", "linked_concept_names": ["光模块"],
+            "industry_name": "通信设备", "industry_rank": 1,
+            "concept_stage": "发酵", "industry_stage": "启动",
+            "lifecycle_window_label": "理想共振窗口",
+            "stock_rs": 94.5, "r5": 0.08, "r10": 0.15, "pct_change": 0.04,
+            "up_down_amount_ratio": 1.85,
+        }],
+    }
+    sel_json.write_text(json.dumps(sel_payload, ensure_ascii=False), encoding="utf-8")
+
+    html_with_sel = tmp_path / "report_sel.html"
+    rotation_report.main([
+        "--raw", str(raw),
+        "--calendar", str(cal_json),
+        "--as-of", close_day.isoformat(),
+        "--report-status", "close",
+        "--selection", str(sel_json),
+        "--output", str(html_with_sel),
+    ])
+    html_sel_text = html_with_sel.read_text(encoding="utf-8")
+    assert "共振龙头" in html_sel_text
+    assert "理想共振窗口" in html_sel_text
+
+    # 3. Runner intraday run preserves close_selection cache and isolates intraday
+    out_html = tmp_path / "latest.html"
+    meta_json = tmp_path / "latest.json"
+    close_sel_cache = tmp_path / "latest-selection-close.json"
+    close_sel_cache.write_text(json.dumps(sel_payload, ensure_ascii=False), encoding="utf-8")
+
+    def fake_probe(probe_dir, board_types, **kwargs):
+        target_raw = probe_dir / "raw"
+        target_raw.mkdir(parents=True, exist_ok=True)
+        for src_file in raw.iterdir():
+            (target_raw / src_file.name).write_bytes(src_file.read_bytes())
+        item = {
+            "catalog_count": 2, "duplicate_codes": [], "requested": 2,
+            "successful": 2, "failed": 0, "coverage": 1.0,
+            "bars_with_duplicate_dates": 0, "bars_with_invalid_ohlc": 0,
+            "bars_with_missing_prices": 0,
+        }
+        now_t = datetime(intraday_day.year, intraday_day.month, intraday_day.day, 10, 30, tzinfo=TZ)
+        return {
+            "started_at": now_t.isoformat(),
+            "finished_at": now_t.isoformat(),
+            "types": {"GN": dict(item), "HY": dict(item)},
+        }
+
+    res = rotation_runner.run(
+        out_html,
+        meta_json,
+        tmp_path / "batches",
+        now=datetime(intraday_day.year, intraday_day.month, intraday_day.day, 10, 30, tzinfo=TZ),
+        calendar=days,
+        probe_fn=fake_probe,
+        close_selection_path=close_sel_cache,
+    )
+    assert res["action"] == "generated"
+    assert res["selection_pit_status"] == "pit_exact"
+    rendered = out_html.read_text(encoding="utf-8")
+    assert "盘中隔离提示" in rendered
+    assert "共振龙头" in rendered
+    meta = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert meta["selection_sha256"]
+    assert rotation_runner.valid_cached_report(
+        out_html, meta_json, report_status="intraday", target_date=intraday_day
+    ) is not None
+

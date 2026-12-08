@@ -148,6 +148,10 @@ easy_tdx 日终采集 (板块日线 + 每日成分股快照 + 全市场个股日
    - 统一对比独立留出期内的：**胜率、单笔净收益（均值/中位数）、盈亏比、年化收益、最大回撤、交易笔数、换手率、单一热点簇最大持仓集中度**。
    - 按宽基指数趋势与市场广度划分为 **上升市 / 震荡市 / 下跌市** 三个子环境分别统计 V0–V5 表现，定位板块过滤在何种环境下贡献正期望。
 2. **分级交付与上线门槛**
-   - **M1（数据沉淀）**：完成每日收盘 `GN`/`HY` 成分股点时快照采集、个股日线同步与板块真实广度计算。
-   - **M2（选股看板研究版）**：产出每日收盘「双板块共振热点簇 + 右上角强势候选股」机读 JSON 与报告单表（盘中严格隔离，仅展示最近已确认收盘结果）。
-   - **M3（消融验证晋级）**：在具备真实点时成分股的独立留出期内，仅当 V4/V5 相比 V0 及单板块版本（V1/V2）在胜率或单笔净收益上改善、最大回撤不恶化且交易样本充足（默认 ≥ 50 笔）时，方可移除“研究观察”标签；否则维持研究观察状态并如实公布消融对比数据。
+   - **M1（数据沉淀 — ✅ 已完成）**：完成每日收盘 `GN`/`HY` 成分股点时快照采集、个股日线同步与板块真实广度计算。
+     - 实现模块：`storage/schema.sql`、`storage/repository.py`、`services/breadth.py`、`services/members_sync.py`、`cli.py`（`members-sync`）
+     - 单测：`tests/test_m1_breadth_pit.py`
+   - **M2（选股看板研究版 — ✅ 已完成）**：产出每日收盘「双板块共振热点簇 + 右上角强势候选股」机读 JSON 与报告单表（盘中严格隔离，仅展示最近已确认收盘结果）。
+     - 实现模块：`config.py`、`services/dual_scoring.py`、`services/clustering.py`、`services/resonance.py`、`services/stock_selector.py`、`cli.py`（`select`）、`services/rotation_report.py`、`services/rotation_runner.py`
+     - 单测：`tests/test_m2_resonance_selection.py`（全量测试 `94 passed`）
+   - **M3（消融验证晋级 — ⏳ 待实施）**：实现 Phase 4 第二层个股交易触发接口与 Phase 5 `services/ablation.py`；在具备真实点时成分股的独立留出期内，仅当 V4/V5 相比 V0 及单板块版本（V1/V2）在胜率或单笔净收益上改善、最大回撤不恶化且交易样本充足（默认 ≥ 50 笔）时，方可移除“研究观察”标签；否则维持研究观察状态并如实公布消融对比数据。
