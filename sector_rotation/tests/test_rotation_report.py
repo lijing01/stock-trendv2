@@ -80,3 +80,107 @@ def test_report_rejects_unknown_status():
         assert "report_status" in str(error)
     else:
         raise AssertionError("unknown report status must be rejected")
+
+
+def test_render_report_includes_hotspots_candidates_launch_and_lifecycle():
+    target_dates = [date(2026, 12, day) for day in (1, 2, 3, 4, 7)]
+    rankings = {
+        kind: {day: [{"sector_id": "a", "sector_name": "甲", "pct_change": 2.5}] for day in target_dates}
+        for kind in ("GN", "HY")
+    }
+    coverage = {kind: {day: (1, 1) for day in target_dates} for kind in ("GN", "HY")}
+    row = {
+        "sector_id": "880001",
+        "sector_name": "人工智能",
+        "model_version": "light_v1",
+        "total_score": 88.5,
+        "current_rank": 2.0,
+        "r5": 0.08,
+        "r10": 0.14,
+        "r5_excess": 0.06,
+        "r10_excess": 0.11,
+        "rs_score": 91.0,
+        "persistence_count": 3,
+        "trend_score": 100.0,
+        "amount_ratio": 1.65,
+        "breadth_score": None,
+        "rising_member_ratio": None,
+        "breadth_coverage": None,
+        "raw_signal": "发酵",
+        "stage_evidence": ["近5日至少3次Top20", "RS得分≥70", "趋势得分≥75"],
+        "confirmed_stage": "发酵",
+        "stage_start_date": "2026-12-04",
+        "stage_start_unknown": False,
+        "duration_trading_days": 2,
+        "observed_duration_days": 2,
+        "last_confirmed_stage": "发酵",
+        "last_confirmed_date": "2026-12-07",
+        "is_today_unknown": False,
+        "change_reason": "连续2个有效交易日出现发酵信号，由启动切换为发酵",
+        "status_note": "维持发酵",
+        "missing_factors": [],
+        "data_status": "research_default|current_catalog_replay",
+    }
+    group_payload = {
+        "type": "GN",
+        "label": "概念板块",
+        "trade_date": "2026-12-07",
+        "mode": "scored",
+        "quality_gate": {
+            "passed": True,
+            "valid_count": 269,
+            "expected_count": 269,
+            "min_coverage": 1.0,
+            "coverage_threshold": 0.95,
+            "issues": [],
+        },
+        "models": {
+            "light_v1": {
+                "enabled": True,
+                "confirmed_count": 1,
+                "displayed_count": 1,
+                "confirmed_candidates": [row],
+            },
+            "full_v1": {
+                "enabled": False,
+                "reason": "缺少成分广度，暂保留 light_v1",
+                "confirmed_candidates": [],
+            },
+        },
+        "launch_signals": [{**row, "sector_id": "880002", "sector_name": "算力租赁", "confirmed_stage": "启动", "raw_signal": "启动"}],
+        "lifecycle_dates": ["2026-12-04", "2026-12-07"],
+        "lifecycle_history": [{
+            "sector_id": "880001",
+            "sector_name": "人工智能",
+            "latest": row,
+            "history": [
+                {"trade_date": "2026-12-04", "raw_signal": "发酵", "confirmed_stage": "启动"},
+                {"trade_date": "2026-12-07", "raw_signal": "发酵", "confirmed_stage": "发酵"},
+            ],
+        }],
+        "stage_summary": {"发酵": 1, "启动": 1},
+    }
+    hotspots = {
+        "report_status": "intraday",
+        "trade_date": "2026-12-07",
+        "catalog_fingerprint": "abcdef1234567890",
+        "replay_label": "当前目录回放",
+        "research_status": "研究观察",
+        "benchmark": {"name": "CSI300"},
+        "parameters": {"candidate_min_persistence_count": 2, "candidate_min_rs_score": 70, "candidate_top_n": 20},
+        "intraday_isolation": {"note": "盘中仅更新五日盘中榜，收盘候选榜与阶段历史保持2026-12-07收盘批次"},
+        "groups": {"GN": group_payload, "HY": {**group_payload, "type": "HY", "label": "行业板块"}},
+    }
+    html = render_report(
+        target_dates, rankings, coverage,
+        generated_at=datetime(2026, 12, 8, 10, 30),
+        source_note="test",
+        report_status="intraday",
+        hotspots=hotspots,
+    )
+    assert "收盘持续候选榜 · light_v1" in html
+    assert "启动信号（与持续候选分开展示" in html
+    assert "人工智能" in html and "880001" in html
+    assert "算力租赁" in html and "880002" in html
+    assert "盘中隔离提示" in html
+    assert "abcdef123456" in html

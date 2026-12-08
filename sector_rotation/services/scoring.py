@@ -60,6 +60,29 @@ class HotspotScore:
     trend_score: float | None
     breadth_score: float | None
     missing_factors: tuple[str, ...]
+    r5: float | None = None
+    r10: float | None = None
+
+
+@dataclass(frozen=True)
+class BasicObservation:
+    source: str
+    sector_type: str
+    sector_id: str
+    sector_name: str
+    trade_date: date
+    current_rank: float | None
+    r3: float | None
+    r5: float | None
+    r10: float | None
+    persistence_count: int | None
+    persistence_score: float | None
+    amount_ratio: float | None
+    trend_score: float | None
+    breadth_score: float | None
+    stage: str
+    stage_reasons: tuple[str, ...]
+    missing_factors: tuple[str, ...]
 
 
 def percentile_scores(values: Mapping[str, float | None]) -> dict[str, float | None]:
@@ -125,6 +148,8 @@ def score_hotspots(
             market_r10 = _benchmark_return(benchmark_by_date, days, 10)
             raw[sector.sector_id] = {
                 "r3": _return(bars, days, 3),
+                "r5": r5,
+                "r10": r10,
                 "r5_excess": _subtract(r5, market_r5),
                 "r10_excess": _subtract(r10, market_r10),
                 "amount_ratio": _amount_ratio(bars, days),
@@ -186,6 +211,98 @@ def score_hotspots(
                 persistence_score=persistence_score, amount_ratio=item["amount_ratio"],
                 amount_score=amount_scores[sector.sector_id], trend_score=item["trend_score"],
                 breadth_score=item["breadth_score"], missing_factors=missing,
+                r5=item["r5"], r10=item["r10"],
+            ))
+    return output
+
+
+def observe_basic(
+    sectors: Iterable[SectorSeries],
+    trading_days: Sequence[date],
+    *,
+    as_of: date,
+    breadth_coverage_threshold: float = 0.9,
+) -> list[BasicObservation]:
+    """Compute benchmark-free observations without producing light_v1/full_v1 scores."""
+    if not 0 < breadth_coverage_threshold <= 1:
+        raise ValueError("breadth_coverage_threshold must be in (0, 1]")
+    calendar = list(trading_days)
+    if calendar != sorted(set(calendar)) or as_of not in calendar:
+        raise ValueError("trading_days must be sorted, unique, and contain as_of")
+    end = calendar.index(as_of)
+    days = calendar[: end + 1]
+    sector_list = list(sectors)
+    _validate_series(sector_list, ())
+
+    groups: dict[tuple[str, str], list[SectorSeries]] = {}
+    for sector in sector_list:
+        groups.setdefault((sector.source, sector.sector_type), []).append(sector)
+
+    output: list[BasicObservation] = []
+    for group in groups.values():
+        by_sector = {item.sector_id: {bar.trade_date: bar for bar in item.daily} for item in group}
+        daily_ranks = _daily_ranks(group, by_sector, days)
+        for sector in group:
+            bars = by_sector[sector.sector_id]
+            r3 = _return(bars, days, 3)
+            r5 = _return(bars, days, 5)
+            r10 = _return(bars, days, 10)
+            amount_ratio = _amount_ratio(bars, days)
+            trend_score = _trend_score(bars, days)
+            breadth_score = _breadth_score(sector, breadth_coverage_threshold)
+            recent_ranks = _rank_window(daily_ranks, sector.sector_id, days, 5, include_current=True)
+            persistence_count = None if recent_ranks is None else sum(rank <= 20 for rank in recent_ranks)
+            persistence_score = None if persistence_count is None else persistence_count / 5 * 100
+            current_rank = daily_ranks.get(as_of, {}).get(sector.sector_id)
+            prior_five = _rank_window(daily_ranks, sector.sector_id, days, 5, include_current=False)
+            prior_three = _rank_window(daily_ranks, sector.sector_id, days, 3, include_current=False)
+            stage, reasons = _stage(
+                current_rank=current_rank,
+                prior_five=prior_five,
+                recent_five=recent_ranks,
+                prior_three=prior_three,
+                r3=r3,
+                pct_change=_value(bars, as_of, "pct_change"),
+                close=_value(bars, as_of, "close"),
+                ma10=_moving_average(bars, days, 10),
+                amount_ratio=amount_ratio,
+                rising_ratio=_covered_ratio(
+                    sector.rising_member_ratio,
+                    sector.breadth_coverage,
+                    breadth_coverage_threshold,
+                ),
+                rs_score=None,
+                trend_score=trend_score,
+            )
+            missing = tuple(
+                name
+                for name, value in (
+                    ("benchmark", None),
+                    ("r5", r5),
+                    ("r10", r10),
+                    ("persistence", persistence_score),
+                    ("trend", trend_score),
+                )
+                if value is None
+            )
+            output.append(BasicObservation(
+                source=sector.source,
+                sector_type=sector.sector_type,
+                sector_id=sector.sector_id,
+                sector_name=sector.sector_name,
+                trade_date=as_of,
+                current_rank=current_rank,
+                r3=r3,
+                r5=r5,
+                r10=r10,
+                persistence_count=persistence_count,
+                persistence_score=persistence_score,
+                amount_ratio=amount_ratio,
+                trend_score=trend_score,
+                breadth_score=breadth_score,
+                stage=stage,
+                stage_reasons=reasons,
+                missing_factors=missing,
             ))
     return output
 

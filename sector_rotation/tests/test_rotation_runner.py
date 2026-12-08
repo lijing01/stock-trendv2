@@ -219,3 +219,113 @@ def test_pair_publish_rolls_back_when_metadata_replace_fails(tmp_path, monkeypat
 
     assert output.read_bytes() == b"old html"
     assert metadata.read_bytes() == b"old metadata"
+
+
+def test_runner_publishes_close_hotspots_and_preserves_them_during_intraday(tmp_path):
+    from sector_rotation.tests.test_hotspots_lifecycle import (
+        _create_probe_batch,
+        _make_calendar,
+        _write_benchmark,
+    )
+
+    calendar = _make_calendar(32)
+    close_day = calendar[-2]
+    intraday_day = calendar[-1]
+    bench_csv = tmp_path / "bench.csv"
+    _write_benchmark(bench_csv, calendar)
+
+    output = tmp_path / "latest.html"
+    metadata = tmp_path / "latest.json"
+    hotspots_out = tmp_path / "latest-hotspots.json"
+    close_hotspots = tmp_path / "latest-hotspots-close.json"
+
+    def make_summary(now_dt, gn_n, hy_n):
+        def item(n):
+            return {
+                "catalog_count": n,
+                "duplicate_codes": [],
+                "requested": n,
+                "successful": n,
+                "failed": 0,
+                "coverage": 1.0,
+                "bars_with_duplicate_dates": 0,
+                "bars_with_invalid_ohlc": 0,
+                "bars_with_missing_prices": 0,
+            }
+        return {
+            "started_at": (now_dt - timedelta(seconds=3)).isoformat(),
+            "finished_at": now_dt.isoformat(),
+            "types": {"GN": item(gn_n), "HY": item(hy_n)},
+        }
+
+    close_now = datetime.combine(close_day, datetime.min.time(), tzinfo=TZ).replace(hour=16, minute=10)
+
+    def probe_close(output_dir, board_types, **kwargs):
+        _create_probe_batch(output_dir / "raw", calendar[:-1], gn_count=22, hy_count=22)
+        summary = make_summary(close_now, 22, 22)
+        (output_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        return summary
+
+    res_close = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=close_now,
+        calendar=calendar,
+        probe_fn=probe_close,
+        benchmark_path=bench_csv,
+        benchmark_name="CSI-TEST",
+        hotspots_output=hotspots_out,
+        close_hotspots_path=close_hotspots,
+    )
+    assert res_close["action"] == "generated"
+    assert res_close["report_status"] == "close"
+    assert hotspots_out.is_file() and close_hotspots.is_file()
+    close_json = json.loads(hotspots_out.read_text(encoding="utf-8"))
+    assert close_json["trade_date"] == close_day.isoformat()
+    assert close_json["groups"]["GN"]["models"]["light_v1"]["confirmed_count"] > 0
+
+    intraday_now = datetime.combine(intraday_day, datetime.min.time(), tzinfo=TZ).replace(hour=10, minute=30)
+
+    def probe_intraday(output_dir, board_types, **kwargs):
+        _create_probe_batch(
+            output_dir / "raw",
+            calendar,
+            gn_count=22,
+            hy_count=22,
+            price_overrides={("GN", "GN021", intraday_day): 9999.0},
+            pre_close_date=close_day,
+        )
+        summary = make_summary(intraday_now, 22, 22)
+        (output_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        return summary
+
+    res_intraday = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=intraday_now,
+        calendar=calendar,
+        probe_fn=probe_intraday,
+        benchmark_path=bench_csv,
+        benchmark_name="CSI-TEST",
+        hotspots_output=hotspots_out,
+        close_hotspots_path=close_hotspots,
+    )
+    assert res_intraday["action"] == "generated"
+    assert res_intraday["report_status"] == "intraday"
+    intraday_json = json.loads(hotspots_out.read_text(encoding="utf-8"))
+    assert intraday_json["report_status"] == "intraday"
+    assert intraday_json["trade_date"] == close_day.isoformat()
+    assert intraday_json["intraday_date"] == intraday_day.isoformat()
+    assert intraday_json["intraday_isolation"]["preserved_from_close_cache"] is True
+    assert intraday_json["groups"] == close_json["groups"]
+    assert intraday_json["same_source_check"]["check_type"] == "same_source_check"
+    assert json.loads(close_hotspots.read_text(encoding="utf-8")) == close_json
+    html = output.read_text(encoding="utf-8")
+    assert "盘中隔离提示" in html
+    assert "GN021" in html
+    assert "同源检查" in html
+    assert rotation_runner.valid_cached_report(
+        output, metadata, report_status="intraday", target_date=intraday_day
+    )

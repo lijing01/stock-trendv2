@@ -5,6 +5,7 @@ from sector_rotation.services.scoring import (
     BenchmarkDaily,
     SectorDaily,
     SectorSeries,
+    observe_basic,
     percentile_scores,
     score_hotspots,
 )
@@ -107,6 +108,24 @@ class ScoringTests(unittest.TestCase):
         self.assertIsNone(result.breadth_score)
         self.assertIsNone(result.total_score)
         self.assertEqual(result.stage, "未知")
+
+    def test_r5_r10_populated_and_basic_observation_has_no_model_score(self):
+        sectors = [self.sector("strong", 2), self.sector("weak", 0.2, breadth=False)]
+        light = {
+            item.sector_id: item
+            for item in score_hotspots(sectors, self.benchmark, self.days, as_of=self.days[-1], model_version="light_v1")
+        }
+        self.assertIsNotNone(light["strong"].r5)
+        self.assertIsNotNone(light["strong"].r10)
+
+        basic = {
+            item.sector_id: item
+            for item in observe_basic(sectors, self.days, as_of=self.days[-1])
+        }
+        self.assertEqual(basic["strong"].r5, light["strong"].r5)
+        self.assertEqual(basic["strong"].r10, light["strong"].r10)
+        self.assertEqual(basic["strong"].trend_score, light["strong"].trend_score)
+        self.assertIn("benchmark", basic["strong"].missing_factors)
 
 
 if __name__ == "__main__":
