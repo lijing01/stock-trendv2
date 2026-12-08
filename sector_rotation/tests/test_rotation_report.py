@@ -178,9 +178,12 @@ def test_render_report_includes_hotspots_candidates_launch_and_lifecycle():
         report_status="intraday",
         hotspots=hotspots,
     )
-    assert "收盘持续候选榜 · light_v1" in html
-    assert "启动信号（与持续候选分开展示" in html
+    assert "收盘热点与生命周期" in html
+    assert html.count('class="hs-table"') == 2  # one unified table per group (GN & HY)
+    assert 'data-filter="candidate"' in html
+    assert 'data-filter="launch"' in html
+    assert "持续候选" in html and "启动信号" in html
     assert "人工智能" in html and "880001" in html
     assert "算力租赁" in html and "880002" in html
-    assert "盘中隔离提示" in html
+    assert "盘中已隔离" in html
     assert "abcdef123456" in html
