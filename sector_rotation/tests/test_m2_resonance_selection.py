@@ -614,10 +614,14 @@ def test_rotation_report_and_runner_embed_selection_and_isolate_intraday(tmp_pat
         close_selection_path=close_sel_cache,
     )
     assert res["action"] == "generated"
-    assert res["selection_pit_status"] == "pit_exact"
+    assert res["selection_pit_status"] == "missing_pit_members"
     rendered = out_html.read_text(encoding="utf-8")
+    assert "盘中实时" in rendered
+    assert "昨收确认" in rendered
     assert "盘中隔离提示" in rendered
     assert "共振龙头" in rendered
+    # Close selection cache on disk must never be overwritten during intraday runs
+    assert json.loads(close_sel_cache.read_text(encoding="utf-8"))["report_status"] == "close"
     meta = json.loads(meta_json.read_text(encoding="utf-8"))
     assert meta["selection_sha256"]
     assert rotation_runner.valid_cached_report(

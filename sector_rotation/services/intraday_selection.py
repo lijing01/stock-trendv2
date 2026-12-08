@@ -1,0 +1,351 @@
+"""In-memory intraday quote synthesis & full-day amount projection for dual-sector selection.
+
+Strictly non-mutating: never writes unconfirmed intraday bars into DuckDB or benchmark CSV.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time
+import math
+from typing import Any, Callable, Mapping, Sequence
+
+from .breadth import StockDailyBar, enrich_stock_bar
+from .calendar import SHANGHAI
+from .members_sync import (
+    _adjust_none_arg,
+    _default_tdx_client_factory,
+    _infer_market,
+    _period_daily_arg,
+    _records_from_table,
+    _shanghai,
+)
+from .scoring import BenchmarkDaily, SectorDaily, SectorSeries
+
+
+FULL_TRADING_MINUTES = 240.0
+MIN_PROJECTION_MINUTES = 15.0
+EARLY_OPEN_WARNING_MESSAGE = "开盘前15分钟量能折算波动较大，盘中放量比与权重失真判定仅供参考。"
+
+
+@dataclass(frozen=True)
+class IntradayProjection:
+    quote_time: datetime
+    elapsed_minutes: float
+    effective_minutes: float
+    projection_factor: float
+    early_open_warning: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "quote_time": self.quote_time.isoformat(),
+            "elapsed_minutes": round(self.elapsed_minutes, 2),
+            "effective_minutes": round(self.effective_minutes, 2),
+            "projection_factor": round(self.projection_factor, 4),
+            "early_open_warning": self.early_open_warning,
+            "early_open_note": EARLY_OPEN_WARNING_MESSAGE if self.early_open_warning else None,
+        }
+
+
+@dataclass(frozen=True)
+class IntradayMarketSnapshot:
+    quote_time: datetime
+    stock_quotes: tuple[Mapping[str, Any], ...]
+    benchmark_close: float | None
+    benchmark_date: date | None = None
+
+
+def _finite(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_pos(value: Any) -> float | None:
+    parsed = _finite(value)
+    return parsed if parsed is not None and parsed > 0 else None
+
+
+def compute_intraday_projection(now: datetime | None = None) -> IntradayProjection:
+    """Compute elapsed A-share trading minutes (09:30-11:30, 13:00-15:00) and amount factor."""
+    current = _shanghai(now)
+    t = current.time().replace(tzinfo=None)
+    minutes_of_day = t.hour * 60.0 + t.minute + t.second / 60.0
+
+    morning_start = 9 * 60.0 + 30.0   # 570
+    morning_end = 11 * 60.0 + 30.0    # 690
+    afternoon_start = 13 * 60.0       # 780
+    afternoon_end = 15 * 60.0         # 900
+
+    if minutes_of_day <= morning_start:
+        elapsed = 0.0
+    elif minutes_of_day <= morning_end:
+        elapsed = minutes_of_day - morning_start
+    elif minutes_of_day < afternoon_start:
+        elapsed = 120.0
+    elif minutes_of_day <= afternoon_end:
+        elapsed = 120.0 + (minutes_of_day - afternoon_start)
+    else:
+        elapsed = FULL_TRADING_MINUTES
+
+    effective = max(min(elapsed, FULL_TRADING_MINUTES), MIN_PROJECTION_MINUTES)
+    factor = FULL_TRADING_MINUTES / effective
+    early_open = time(9, 30) <= t < time(9, 45)
+    return IntradayProjection(
+        quote_time=current,
+        elapsed_minutes=elapsed,
+        effective_minutes=effective,
+        projection_factor=factor,
+        early_open_warning=early_open,
+    )
+
+
+def fetch_intraday_market_snapshot(
+    *,
+    trade_date: date,
+    benchmark_code: str = "000300",
+    benchmark_market: int = 1,
+    now: datetime | None = None,
+    client: Any = None,
+    client_factory: Callable[[], Any] = _default_tdx_client_factory,
+) -> IntradayMarketSnapshot:
+    """Fetch full A-share live quotes (~1.6s) and live benchmark bar in a single TDX session."""
+    from easy_tdx.mac.enums import Category
+
+    quote_time = _shanghai(now)
+    owns_client = client is None
+    active_client = client if client is not None else client_factory()
+    try:
+        quotes_df = active_client.get_stock_quotes_list(Category.A, count=6500)
+        quote_records = tuple(_records_from_table(quotes_df))
+
+        bench_df = active_client.get_stock_kline(
+            benchmark_market,
+            benchmark_code,
+            period=_period_daily_arg(),
+            count=3,
+            adjust=_adjust_none_arg(),
+        )
+        bench_records = _records_from_table(bench_df)
+    finally:
+        if owns_client and hasattr(active_client, "disconnect"):
+            try:
+                active_client.disconnect()
+            except Exception:
+                pass
+
+    bench_close: float | None = None
+    bench_day: date | None = None
+    for row in bench_records:
+        raw_dt = row.get("datetime") or row.get("trade_date") or row.get("date")
+        if raw_dt is None:
+            continue
+        day = raw_dt.date() if isinstance(raw_dt, datetime) else date.fromisoformat(str(raw_dt)[:10])
+        val = _finite_pos(row.get("close"))
+        if val is None:
+            continue
+        if day == trade_date:
+            bench_close = val
+            bench_day = day
+            break
+        if day < trade_date and (bench_day is None or day > bench_day):
+            bench_close = val
+            bench_day = day
+
+    return IntradayMarketSnapshot(
+        quote_time=quote_time,
+        stock_quotes=quote_records,
+        benchmark_close=bench_close,
+        benchmark_date=bench_day,
+    )
+
+
+def project_intraday_sector_series(
+    series_list: Sequence[SectorSeries],
+    *,
+    intraday_date: date,
+    projection_factor: float,
+) -> list[SectorSeries]:
+    """Scale only intraday_date's sector bar amount by projection_factor in memory."""
+    if projection_factor <= 1.0 + 1e-9:
+        return list(series_list)
+    projected: list[SectorSeries] = []
+    for series in series_list:
+        bars: list[SectorDaily] = []
+        for bar in series.daily:
+            if bar.trade_date == intraday_date and bar.amount is not None and bar.amount > 0:
+                bars.append(
+                    SectorDaily(
+                        trade_date=bar.trade_date,
+                        close=bar.close,
+                        amount=bar.amount * projection_factor,
+                        pct_change=bar.pct_change,
+                    )
+                )
+            else:
+                bars.append(bar)
+        projected.append(
+            SectorSeries(
+                source=series.source,
+                sector_type=series.sector_type,
+                sector_id=series.sector_id,
+                sector_name=series.sector_name,
+                daily=tuple(bars),
+            )
+        )
+    return projected
+
+
+def append_intraday_benchmark(
+    historical_benchmark: Sequence[BenchmarkDaily],
+    *,
+    intraday_date: date,
+    live_close: float | None,
+) -> list[BenchmarkDaily]:
+    """Append or replace intraday_date benchmark close in memory."""
+    by_day = {bar.trade_date: bar for bar in historical_benchmark if bar.trade_date <= intraday_date}
+    if live_close is not None and math.isfinite(live_close) and live_close > 0:
+        by_day[intraday_date] = BenchmarkDaily(intraday_date, float(live_close))
+    return [by_day[d] for d in sorted(by_day)]
+
+
+def merge_intraday_stock_bars(
+    historical_bars_by_code: Mapping[str, Sequence[StockDailyBar]],
+    stock_quotes: Sequence[Mapping[str, Any]],
+    *,
+    intraday_date: date,
+    projection_factor: float,
+) -> tuple[dict[str, list[StockDailyBar]], dict[str, float]]:
+    """Append in-memory projected intraday StockDailyBar onto T-1 confirmed stock histories.
+
+    Returns (merged_bars_by_code, raw_intraday_amount_by_code).
+    """
+    merged: dict[str, list[StockDailyBar]] = {}
+    last_known_meta: dict[str, tuple[str | None, int | None, date | None, float | None]] = {}
+
+    for code, bars in historical_bars_by_code.items():
+        prior = sorted((b for b in bars if b.trade_date < intraday_date), key=lambda b: b.trade_date)
+        if prior:
+            merged[str(code)] = prior
+            tail = prior[-1]
+            last_known_meta[str(code)] = (tail.stock_name, tail.market, tail.list_date, tail.close)
+
+    raw_amounts: dict[str, float] = {}
+    seen_codes: set[str] = set()
+    for row in stock_quotes:
+        raw_code = row.get("code") or row.get("stock_code")
+        if raw_code is None:
+            continue
+        code = str(raw_code).strip()
+        if not code or code.lower() == "nan" or code in seen_codes:
+            continue
+        seen_codes.add(code)
+
+        hist_name, hist_market, hist_list_date, hist_close = last_known_meta.get(
+            code, (None, None, None, None)
+        )
+        raw_name = row.get("name") or row.get("stock_name")
+        name = (
+            str(raw_name).strip()
+            if raw_name is not None and str(raw_name).strip() not in ("", "None", "nan")
+            else hist_name
+        )
+        market = _infer_market(code, row.get("market") if row.get("market") is not None else hist_market)
+
+        close_v = _finite_pos(row.get("close"))
+        pre_close_v = _finite_pos(row.get("pre_close")) or _finite_pos(hist_close)
+        open_v = _finite_pos(row.get("open"))
+        high_v = _finite_pos(row.get("high"))
+        low_v = _finite_pos(row.get("low"))
+        vol_v = _finite(row.get("vol") if "vol" in row else row.get("volume"))
+        raw_amt = _finite(row.get("amount"))
+
+        suspended = (
+            close_v is None
+            or (vol_v is not None and vol_v <= 0)
+            or (raw_amt is not None and raw_amt <= 0)
+        )
+        projected_amt = (
+            raw_amt * projection_factor
+            if (raw_amt is not None and raw_amt > 0 and not suspended)
+            else raw_amt
+        )
+        if raw_amt is not None and raw_amt >= 0:
+            raw_amounts[code] = raw_amt
+
+        live_bar = enrich_stock_bar(
+            StockDailyBar(
+                stock_code=code,
+                trade_date=intraday_date,
+                open=open_v,
+                high=high_v,
+                low=low_v,
+                close=None if suspended else close_v,
+                pre_close=pre_close_v,
+                volume=vol_v,
+                amount=projected_amt,
+                pct_change=_finite(row.get("pct_change")),
+                stock_name=name,
+                market=market,
+                is_suspended=suspended,
+                list_date=hist_list_date,
+            )
+        )
+        if hist_list_date is not None and live_bar.list_date is None:
+            live_bar = replace(live_bar, list_date=hist_list_date)
+        merged.setdefault(code, []).append(live_bar)
+
+    return merged, raw_amounts
+
+
+def annotate_vs_close_baseline(
+    intraday_payload: dict[str, Any],
+    close_baseline: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Tag intraday candidate stocks and clusters against yesterday's confirmed close baseline."""
+    if not close_baseline or not isinstance(close_baseline, Mapping):
+        return intraday_payload
+
+    prev_candidates = {
+        str(row["stock_code"]): int(row.get("rank", idx))
+        for idx, row in enumerate(close_baseline.get("candidate_stocks") or [], 1)
+        if row.get("stock_code")
+    }
+    prev_clusters = {
+        str(cl.get("representative_id") or cl.get("representative_name")): idx
+        for idx, cl in enumerate(close_baseline.get("concept_clusters") or [], 1)
+    }
+
+    new_count = 0
+    kept_count = 0
+    for row in intraday_payload.get("candidate_stocks") or []:
+        code = str(row.get("stock_code", ""))
+        prev_rank = prev_candidates.get(code)
+        if prev_rank is None:
+            row["vs_close_status"] = "new"
+            row["vs_close_label"] = "盘中新晋"
+            row["prev_close_rank"] = None
+            new_count += 1
+        else:
+            curr_rank = int(row.get("rank", prev_rank))
+            delta = prev_rank - curr_rank
+            delta_txt = f"↑{delta}" if delta > 0 else (f"↓{abs(delta)}" if delta < 0 else "持平")
+            row["vs_close_status"] = "kept"
+            row["vs_close_label"] = f"维持({delta_txt})"
+            row["prev_close_rank"] = prev_rank
+            kept_count += 1
+
+    for cl in intraday_payload.get("concept_clusters") or []:
+        key = str(cl.get("representative_id") or cl.get("representative_name"))
+        cl["vs_close_new"] = key not in prev_clusters
+
+    meta = dict(intraday_payload.get("intraday_meta") or {})
+    meta["close_baseline_date"] = close_baseline.get("trade_date")
+    meta["new_candidate_count"] = new_count
+    meta["kept_candidate_count"] = kept_count
+    intraday_payload["intraday_meta"] = meta
+    return intraday_payload

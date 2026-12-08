@@ -492,19 +492,13 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
     return header_html + model_switch_html + tables_html + "</div>"
 
 
-def _render_selection_section(
+def _render_single_selection_view(
     selection: Mapping[str, Any],
     *,
-    report_status: str,
+    view_mode: str,
+    outer_report_status: str,
 ) -> str:
-    """Render compact single-table dual-sector resonance & strong stock observation pool."""
-    if selection.get("report_status") != "close":
-        return (
-            '<section class="hotspots-block">'
-            '<div class="warn-box"><b>选股观察池已隔离</b>仅展示盘后已确认收盘数据，拒绝使用未收盘盘中数据计算选股池。</div>'
-            "</section>"
-        )
-
+    """Render one selection pane (either 'intraday' live or 'close' confirmed)."""
     summary = selection.get("summary") or {}
     models = selection.get("models") or {}
     res_summary = selection.get("resonance_summary") or {}
@@ -517,13 +511,47 @@ def _render_selection_section(
     concept_leaders = list(selection.get("concept_leaders") or [])
     industry_leaders = list(selection.get("industry_leaders") or [])
     readiness_note = selection.get("readiness_note")
+    intraday_meta = selection.get("intraday_meta") or {}
 
-    warnings = []
-    if report_status == "intraday":
-        warnings.append(
-            f'<div class="notice"><b>盘中隔离提示</b>以下双板块共振选股池严格保持最近收盘基准日（{escape(trade_date)}）结果，盘中不重算。</div>'
+    warnings: list[str] = []
+    if view_mode == "intraday":
+        raw_qt = str(intraday_meta.get("quote_time") or selection.get("known_at") or "")
+        qt_short = raw_qt[11:19] if len(raw_qt) >= 19 else (raw_qt or "实时")
+        elapsed = intraday_meta.get("elapsed_minutes")
+        factor = intraday_meta.get("projection_factor")
+        members_base = str(intraday_meta.get("members_base_date") or "最近收盘日")
+        new_cnt = intraday_meta.get("new_candidate_count")
+        kept_cnt = intraday_meta.get("kept_candidate_count")
+        elapsed_txt = (
+            f"已开盘 {float(elapsed):.0f}/240 分钟（成交额按 {float(factor):.2f}x 折算全天口径）"
+            if elapsed is not None and factor is not None
+            else "成交额按盘中进度折算全天口径"
         )
-    if pit_status == "static_members_replay" or selection.get("replay_warning"):
+        vs_txt = (
+            f" · 较昨收：新晋 {new_cnt} / 维持 {kept_cnt}"
+            if new_cnt is not None and kept_cnt is not None
+            else ""
+        )
+        warnings.append(
+            f'<div class="notice"><b>盘中实时生成说明</b>'
+            f"快照时间：{escape(qt_short)} · {escape(elapsed_txt)} · 成分股底座：{escape(members_base)}{escape(vs_txt)}。"
+            "盘中未收盘结果仅作实时观察且绝不写入正式库，不构成买卖建议。</div>"
+        )
+        if intraday_meta.get("early_open_warning"):
+            early_msg = str(
+                intraday_meta.get("early_open_note")
+                or "开盘前15分钟量能折算波动较大，盘中放量比与权重失真判定仅供参考。"
+            )
+            warnings.append(
+                f'<div class="warn-box"><b>开盘前15分钟量能折算波动较大</b>{escape(early_msg)}</div>'
+            )
+    elif outer_report_status == "intraday":
+        warnings.append(
+            f'<div class="notice"><b>盘中隔离提示（昨收确认快照）</b>'
+            f"以下结果严格保持最近已确认收盘基准日（{escape(trade_date)}），不受今日盘中波动影响。</div>"
+        )
+
+    if pit_status in ("static_members_replay", "intraday_static_members_replay") or selection.get("replay_warning"):
         warnings.append(
             f'<div class="warn-box"><b>静态成分股回放警告（static_members_replay）</b>'
             f'{escape(str(selection.get("replay_warning") or "历史日期缺失当日成分股快照，存在前视偏差，仅作研究观察。"))}</div>'
@@ -533,8 +561,9 @@ def _render_selection_section(
             f'<div class="notice"><b>M1/M2 数据就绪提示</b>{escape(str(readiness_note))}</div>'
         )
 
+    date_label = "盘中日期" if view_mode == "intraday" else "收盘基准"
     summary_items = [
-        f'<span><b>收盘基准</b> {escape(trade_date)}</span>',
+        f'<span><b>{date_label}</b> {escape(trade_date)}</span>',
         f'<span><b>PIT口径</b> {escape(pit_status)}</span>',
         f'<span><b>模型</b> {escape(str(models.get("concept_model", "—")))} / {escape(str(models.get("industry_model", "—")))}</span>',
         f'<span><b>去重概念簇</b> {summary.get("dedup_cluster_count", 0)}</span>',
@@ -546,7 +575,9 @@ def _render_selection_section(
 
     top_concepts_text = (
         "；".join(
-            f"{escape(str(cl['representative_name']))}({cl.get('member_concept_count', 1)}概念/{escape(str(cl.get('confirmed_stage', '未知')))})"
+            f"{escape(str(cl['representative_name']))}"
+            f"{'[新]' if cl.get('vs_close_new') else ''}"
+            f"({cl.get('member_concept_count', 1)}概念/{escape(str(cl.get('confirmed_stage', '未知')))})"
             for cl in clusters[:5]
         )
         if clusters
@@ -602,10 +633,16 @@ def _render_selection_section(
             win_label = str(row.get("lifecycle_window_label", "—"))
             ratio = row.get("up_down_amount_ratio")
             ratio_txt = f"涨跌额比 {ratio:.2f}x" if ratio is not None else "纯上涨放量"
+            vs_label = row.get("vs_close_label")
+            vs_status = row.get("vs_close_status")
+            vs_badge = ""
+            if vs_label:
+                role_cls = "role-cand" if vs_status == "new" else "role-life"
+                vs_badge = f' <span class="role {role_cls}">{escape(str(vs_label))}</span>'
             rows_html.append(
                 "<tr>"
                 f"<td>{idx}</td>"
-                f'<td class="left"><b>{escape(str(row.get("stock_name", row["stock_code"])))}</b>'
+                f'<td class="left"><b>{escape(str(row.get("stock_name", row["stock_code"])))}</b>{vs_badge}'
                 f'<small class="sub">{escape(str(row["stock_code"]))}</small></td>'
                 f'<td><div class="cell-stack"><b>{_fmt_num(row.get("composite_score"), 1)}</b>'
                 f'<small class="sub">概{_fmt_num(row.get("concept_score"), 1)} / 行{_fmt_num(row.get("industry_score"), 1)}</small></div></td>'
@@ -623,17 +660,89 @@ def _render_selection_section(
             )
         body_html = "".join(rows_html)
 
+    day_header = "盘中 / 量价健康" if view_mode == "intraday" else "当日 / 量价健康"
     return (
-        '<section class="hotspots-block" id="dual-sector-selection">'
-        '<div class="hs-head"><h2>双板块共振簇 &amp; 强势候选股观察池（研究观察）</h2></div>'
         f'{"".join(warnings)}'
         f'<div class="hs-summary">{"".join(summary_items)}'
         f'<details class="hs-details"><summary>四象限、权重失真与去重簇明细</summary>'
         f'<ul>{"".join(detail_lines)}</ul></details></div>'
         '<div class="table-wrap"><table class="hs-table"><thead><tr>'
-        "<th>#</th><th>个股</th><th>综合板块分</th><th>所属热点簇 / 关联概念</th>"
-        "<th>共振行业</th><th>共振窗口与阶段</th><th>个股RS / 5·10日</th><th>当日 / 量价健康</th>"
+        f"<th>#</th><th>个股</th><th>综合板块分</th><th>所属热点簇 / 关联概念</th>"
+        f"<th>共振行业</th><th>共振窗口与阶段</th><th>个股RS / 5·10日</th><th>{day_header}</th>"
         f"</tr></thead><tbody>{body_html}</tbody></table></div>"
+    )
+
+
+def _render_selection_section(
+    selection: Mapping[str, Any],
+    *,
+    report_status: str,
+) -> str:
+    """Render dual-sector resonance & strong stock observation pool (with intraday/close pill tabs)."""
+    sel_status = str(selection.get("report_status") or "")
+    if sel_status not in ("close", "intraday"):
+        return (
+            '<section class="hotspots-block" id="dual-sector-selection">'
+            '<div class="warn-box"><b>选股观察池状态未知</b>仅支持 close 或 intraday 选股结果渲染。</div>'
+            "</section>"
+        )
+
+    close_baseline = selection.get("close_baseline")
+    has_dual_tabs = (
+        sel_status == "intraday"
+        and isinstance(close_baseline, Mapping)
+        and close_baseline.get("report_status") == "close"
+    )
+
+    if sel_status == "intraday":
+        live_candidates = list(selection.get("candidate_stocks") or [])
+        close_candidates = list((close_baseline or {}).get("candidate_stocks") or []) if has_dual_tabs else []
+        close_date = str((close_baseline or {}).get("trade_date") or "昨收")
+        # Default to live tab when live candidates or live sector scores exist; otherwise default to close tab if live fell back
+        live_scored = int((selection.get("summary") or {}).get("concept_scored_count") or 0) > 0
+        live_default = live_scored or not has_dual_tabs
+
+        pills_html = ""
+        views_html = (
+            f'<div class="model-view{" active" if live_default else ""}" data-model-view="sel-intraday">'
+            + _render_single_selection_view(
+                selection, view_mode="intraday", outer_report_status=report_status
+            )
+            + "</div>"
+        )
+        if has_dual_tabs:
+            assert isinstance(close_baseline, Mapping)
+            pills_html = (
+                '<div class="model-switch">'
+                f'<button type="button" class="pill{" active" if live_default else ""}" data-model-target="sel-intraday">'
+                f"盘中实时 ({len(live_candidates)})</button>"
+                f'<button type="button" class="pill{"" if live_default else " active"}" data-model-target="sel-close">'
+                f"昨收确认 · {escape(close_date)} ({len(close_candidates)})</button>"
+                "</div>"
+            )
+            views_html += (
+                f'<div class="model-view{"" if live_default else " active"}" data-model-view="sel-close">'
+                + _render_single_selection_view(
+                    close_baseline, view_mode="close", outer_report_status="intraday"
+                )
+                + "</div>"
+            )
+        return (
+            '<section class="hotspots-block" id="dual-sector-selection">'
+            '<div class="hs-head"><h2>双板块共振簇 &amp; 强势候选股观察池（研究观察）</h2>'
+            f"{pills_html}</div>"
+            f"{views_html}"
+            "</section>"
+        )
+
+    # Pure close payload (post-close report, or legacy close payload passed directly into intraday render_report)
+    pane = _render_single_selection_view(
+        selection, view_mode="close", outer_report_status=report_status
+    )
+    return (
+        '<section class="hotspots-block" id="dual-sector-selection">'
+        '<div class="hs-head"><h2>双板块共振簇 &amp; 强势候选股观察池（研究观察）</h2></div>'
+        f"{pane}"
         "</section>"
     )
 

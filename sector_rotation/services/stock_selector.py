@@ -488,16 +488,21 @@ def build_dual_sector_selection(
     pit_status: str = "pit_exact",
     known_at: datetime | None = None,
     report_status: str = "close",
+    allow_intraday: bool = False,
+    intraday_meta: Mapping[str, Any] | None = None,
     concept_model: ConceptModelVersion | None = None,
     industry_model: IndustryModelVersion | None = None,
     source: str = "tdx",
 ) -> dict[str, Any]:
     """Run the full M1+M2 dual-sector resonance & Layer-1 strong stock selection pipeline.
 
-    Strictly close-only: refuses to produce live candidate pools from intraday bars.
+    Close-only by default; intraday runs require explicit allow_intraday=True so
+    unconfirmed intraday snapshots are never silently treated as closing signals.
     """
-    if report_status != "close":
-        raise ValueError("双板块共振选股仅支持盘后收盘口径（report_status='close'），盘中必须隔离")
+    if report_status not in ("close", "intraday"):
+        raise ValueError(f"report_status 必须为 'close' 或 'intraday'，收到: {report_status}")
+    if report_status == "intraday" and not allow_intraday:
+        raise ValueError("双板块共振选股仅支持盘后收盘口径（report_status='close'），盘中必须隔离或显式启用 allow_intraday")
     cfg = config or Config()
     calendar = sorted(set(trading_days))
     if trade_date not in calendar:
@@ -740,19 +745,24 @@ def build_dual_sector_selection(
         else None
     )
 
-    return {
+    payload_out: dict[str, Any] = {
         "schema_version": 1,
         "trade_date": trade_date.isoformat(),
         "known_at": effective_known_at,
-        "report_status": "close",
+        "report_status": report_status,
         "pit_status": pit_status,
         "replay_warning": replay_warning,
         "readiness_note": None,
-        "research_status": "研究观察",
+        "research_status": "盘中实时观察" if report_status == "intraday" else "研究观察",
         "research_note": (
-            "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
-            "未经 M3 独立留出期 V0–V5 消融回测验证前，维持研究观察标签；"
-            "本列表仅做选股范围过滤，不构成买卖建议。"
+            "盘中未收盘实时快照（成交额按已开盘分钟数折算全天口径，板块成分股复用最近收盘快照），"
+            "仅作盘中情绪与主线跟踪，绝不写入正式数据库，不构成买卖建议。"
+            if report_status == "intraday"
+            else (
+                "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
+                "未经 M3 独立留出期 V0–V5 消融回测验证前，维持研究观察标签；"
+                "本列表仅做选股范围过滤，不构成买卖建议。"
+            )
         ),
         "models": {
             "concept_model": resolved_concept_model,
@@ -784,22 +794,27 @@ def build_dual_sector_selection(
         "weight_distorted_sectors": distorted_sectors,
         "candidate_stocks": candidate_rows,
     }
+    if intraday_meta is not None:
+        payload_out["intraday_meta"] = dict(intraday_meta)
+    return payload_out
 
 
 def load_selection_json(
     path: Any,
     *,
     max_trade_date: date | None = None,
+    allow_intraday: bool = False,
 ) -> dict[str, Any]:
-    """Load and validate a close-confirmed M2 selection JSON payload."""
+    """Load and validate an M2 selection JSON payload."""
     import json
     from pathlib import Path
 
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    allowed_statuses = {"close", "intraday"} if allow_intraday else {"close"}
     if (
         not isinstance(payload, dict)
         or payload.get("schema_version") != 1
-        or payload.get("report_status") != "close"
+        or payload.get("report_status") not in allowed_statuses
         or not payload.get("trade_date")
     ):
         raise ValueError("选股 JSON 必须为 schema_version=1 且 report_status='close' 的已确认收盘结果")
@@ -818,16 +833,19 @@ def _readiness_only_payload(
     readiness_note: str,
     cfg: Config,
     known_at: datetime | None = None,
+    report_status: str = "close",
+    intraday_meta: Mapping[str, Any] | None = None,
+    close_baseline: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "schema_version": 1,
         "trade_date": trade_date.isoformat() if trade_date else None,
         "known_at": known_at.astimezone(SHANGHAI).isoformat() if known_at else None,
-        "report_status": "close",
+        "report_status": report_status,
         "pit_status": pit_status,
         "replay_warning": None,
         "readiness_note": readiness_note,
-        "research_status": "研究观察",
+        "research_status": "盘中实时观察" if report_status == "intraday" else "研究观察",
         "research_note": (
             "双板块共振权重（概念60%/行业40%）与因子阈值为 V1 初始假设，"
             "未经 M3 独立留出期 V0–V5 消融回测验证前，维持研究观察标签；"
@@ -876,6 +894,11 @@ def _readiness_only_payload(
         "weight_distorted_sectors": [],
         "candidate_stocks": [],
     }
+    if intraday_meta is not None:
+        out["intraday_meta"] = dict(intraday_meta)
+    if close_baseline is not None:
+        out["close_baseline"] = dict(close_baseline)
+    return out
 
 
 def resolve_selection_for_report(
@@ -885,17 +908,23 @@ def resolve_selection_for_report(
     as_of: date,
     report_status: str = "close",
     selection_path: Any | None = None,
+    close_selection_path: Any | None = None,
     db_path: Any | None = None,
     benchmark_path: Any | None = None,
     allow_static_members_replay: bool = False,
     known_at: datetime | None = None,
     config: Config | None = None,
     source: str = "tdx",
+    intraday_fetcher: Any | None = None,
+    benchmark_code: str = "000300",
+    benchmark_market: int = 1,
 ) -> dict[str, Any]:
-    """Build or load a close-confirmed M1/M2 selection payload for HTML report embedding.
+    """Build or load dual-sector selection payload for HTML report embedding.
 
-    Strictly isolates intraday data: when report_status == 'intraday', only uses
-    the latest confirmed closing day strictly before as_of.
+    - report_status == 'close': strictly confirmed close-of-day PIT computation.
+    - report_status == 'intraday': synthesizes live intraday selection in memory
+      (with full-day amount projection and T-1 lifecycle anchoring) AND attaches
+      yesterday's confirmed close payload under `close_baseline` for pill-tab comparison.
     """
     from pathlib import Path
     from .hotspots import load_benchmark_csv, load_tdx_probe_series
@@ -909,25 +938,44 @@ def resolve_selection_for_report(
     )
 
     if selection_path is not None and Path(selection_path).is_file():
-        return load_selection_json(selection_path, max_trade_date=close_day)
+        max_day = as_of if report_status == "intraday" else close_day
+        return load_selection_json(
+            selection_path,
+            max_trade_date=max_day,
+            allow_intraday=(report_status == "intraday"),
+        )
+
+    # Load preserved close baseline when running intraday, if available
+    preserved_close: dict[str, Any] | None = None
+    if report_status == "intraday" and close_selection_path is not None and Path(close_selection_path).is_file():
+        try:
+            candidate_close = load_selection_json(close_selection_path, max_trade_date=close_day)
+            if close_day is None or candidate_close.get("trade_date") <= close_day.isoformat():
+                preserved_close = candidate_close
+        except (OSError, ValueError, KeyError):
+            preserved_close = None
 
     if close_day is None:
         return _readiness_only_payload(
-            trade_date=None,
+            trade_date=as_of if report_status == "intraday" else None,
             pit_status="insufficient_history",
             readiness_note="交易日历缺少已收盘交易日，暂无法生成双板块共振选股池。",
             cfg=cfg,
             known_at=known_at,
+            report_status=report_status,
+            close_baseline=preserved_close,
         )
 
     close_calendar = [d for d in calendar if d <= close_day]
     if len(close_calendar) < 23:
         return _readiness_only_payload(
-            trade_date=close_day,
+            trade_date=as_of if report_status == "intraday" else close_day,
             pit_status="insufficient_history",
             readiness_note=f"截至 {close_day.isoformat()} 仅 {len(close_calendar)} 个交易日（至少需要 23 个交易日），暂无法生成双板块共振选股池。",
             cfg=cfg,
             known_at=known_at,
+            report_status=report_status,
+            close_baseline=preserved_close,
         )
 
     resolved_db = Path(db_path) if db_path is not None else Path(cfg.db_path)
@@ -968,11 +1016,28 @@ def resolve_selection_for_report(
         Path(cfg.benchmark_csv) if cfg.benchmark_csv else None
     )
     if resolved_bench is None or not resolved_bench.is_file():
+        if report_status == "intraday" and preserved_close is not None:
+            from .intraday_selection import compute_intraday_projection
+
+            proj = compute_intraday_projection(known_at)
+            meta = proj.to_dict()
+            meta["members_base_date"] = close_day.isoformat()
+            meta["close_baseline_date"] = preserved_close.get("trade_date")
+            return _readiness_only_payload(
+                trade_date=as_of,
+                pit_status=pit_status,
+                readiness_note="当前缺少宽基基准 CSV（--benchmark），暂无法实时重算今日盘中选股池；可切换至「昨收确认」查看最近收盘结果。",
+                cfg=cfg,
+                known_at=known_at,
+                report_status="intraday",
+                intraday_meta=meta,
+                close_baseline=preserved_close,
+            )
         missing_parts = ["宽基基准 CSV（--benchmark）"]
         if pit_status == "missing_pit_members":
             missing_parts.append(f"{close_day.isoformat()} 点时板块成分股快照与个股日线（members-sync）")
         return _readiness_only_payload(
-            trade_date=close_day,
+            trade_date=as_of if report_status == "intraday" else close_day,
             pit_status=pit_status,
             readiness_note=(
                 f"当前缺少 {' 及 '.join(missing_parts)}，尚未生成双板块评分与强势选股池；"
@@ -980,41 +1045,221 @@ def resolve_selection_for_report(
             ),
             cfg=cfg,
             known_at=known_at,
+            report_status=report_status,
+            close_baseline=preserved_close,
         )
 
     raw_path = Path(raw_dir)
     if not (raw_path / "catalog_GN.json").is_file() or not (raw_path / "catalog_HY.json").is_file():
         return _readiness_only_payload(
-            trade_date=close_day,
+            trade_date=as_of if report_status == "intraday" else close_day,
             pit_status=pit_status,
             readiness_note="原始目录缺少 GN/HY 板块目录与日线，暂无法生成双板块共振选股池。",
             cfg=cfg,
             known_at=known_at,
+            report_status=report_status,
+            close_baseline=preserved_close,
         )
 
-    _, _, series_by_type, _ = load_tdx_probe_series(
+    benchmark_hist = load_benchmark_csv(resolved_bench, known_at=known_at)
+
+    # Build close baseline payload if needed (either report_status == 'close' or missing preserved_close)
+    _, _, close_series_by_type, _ = load_tdx_probe_series(
         raw_path, close_calendar, as_of=close_day, include_as_of=True, source=source
     )
-    benchmark = load_benchmark_csv(resolved_bench, known_at=known_at)
-    payload = build_dual_sector_selection(
-        trade_date=close_day,
-        trading_days=close_calendar,
-        concept_series=series_by_type["GN"],
-        industry_series=series_by_type["HY"],
-        benchmark=benchmark,
-        concept_members=c_members,
-        industry_members=i_members,
-        stock_bars_by_code=stock_bars,
+    if report_status == "close":
+        payload = build_dual_sector_selection(
+            trade_date=close_day,
+            trading_days=close_calendar,
+            concept_series=close_series_by_type["GN"],
+            industry_series=close_series_by_type["HY"],
+            benchmark=benchmark_hist,
+            concept_members=c_members,
+            industry_members=i_members,
+            stock_bars_by_code=stock_bars,
+            config=cfg,
+            pit_status=pit_status,
+            known_at=known_at,
+            report_status="close",
+            source=source,
+        )
+        if pit_status == "missing_pit_members":
+            payload["readiness_note"] = (
+                f"缺少 {close_day.isoformat()} 点时成分股快照与个股日线（严禁静默使用当前成分股回填），"
+                "当前仅输出纯指数轻量版双板块排名（concept_light_v1 / industry_light_v1）；"
+                "盘后执行 `members-sync` 后将自动解锁 Jaccard 去重聚类、权重失真校验与四象限强势股观察池。"
+            )
+        return payload
+
+    # --- Intraday synthesis branch (report_status == 'intraday') ---
+    from .intraday_selection import (
+        annotate_vs_close_baseline,
+        append_intraday_benchmark,
+        compute_intraday_projection,
+        fetch_intraday_market_snapshot,
+        merge_intraday_stock_bars,
+        project_intraday_sector_series,
+    )
+
+    if preserved_close is None:
+        preserved_close = build_dual_sector_selection(
+            trade_date=close_day,
+            trading_days=close_calendar,
+            concept_series=close_series_by_type["GN"],
+            industry_series=close_series_by_type["HY"],
+            benchmark=benchmark_hist,
+            concept_members=c_members,
+            industry_members=i_members,
+            stock_bars_by_code=stock_bars,
+            config=cfg,
+            pit_status=pit_status,
+            known_at=known_at,
+            report_status="close",
+            source=source,
+        )
+        if pit_status == "missing_pit_members":
+            preserved_close["readiness_note"] = (
+                f"缺少 {close_day.isoformat()} 点时成分股快照与个股日线，"
+                "昨收基准仅包含纯指数轻量版双板块排名。"
+            )
+
+    intraday_calendar = sorted(set(close_calendar + [as_of]))
+    proj = compute_intraday_projection(known_at)
+    intraday_meta: dict[str, Any] = proj.to_dict()
+    intraday_meta["members_base_date"] = close_day.isoformat()
+
+    _, _, live_series_by_type, _ = load_tdx_probe_series(
+        raw_path, intraday_calendar, as_of=as_of, include_as_of=True, source=source
+    )
+    has_today_sector_bars = any(
+        any(b.trade_date == as_of for b in s.daily) for s in live_series_by_type["GN"]
+    )
+    if not has_today_sector_bars:
+        intraday_meta["fallback_reason"] = f"原始批次缺少 {as_of.isoformat()} 盘中板块日线"
+        return _readiness_only_payload(
+            trade_date=as_of,
+            pit_status="intraday_sector_bars_missing",
+            readiness_note=f"当前批次缺少 {as_of.isoformat()} 盘中板块行情，请切换至「昨收确认」查看 {close_day.isoformat()} 收盘选股池。",
+            cfg=cfg,
+            known_at=known_at,
+            report_status="intraday",
+            intraday_meta=intraday_meta,
+            close_baseline=preserved_close,
+        )
+
+    projected_gn = project_intraday_sector_series(
+        live_series_by_type["GN"],
+        intraday_date=as_of,
+        projection_factor=proj.projection_factor,
+    )
+    projected_hy = project_intraday_sector_series(
+        live_series_by_type["HY"],
+        intraday_date=as_of,
+        projection_factor=proj.projection_factor,
+    )
+
+    # Anchor confirmed lifecycle stages strictly to T-1 close_day to prevent intraday whipsaw
+    anchored_gn_lc = _build_lifecycles_for_group(
+        close_series_by_type["GN"],
+        benchmark_hist,
+        close_calendar,
+        as_of=close_day,
+        history_days=cfg.lifecycle_history_days,
+        confirmation_days=cfg.lifecycle_confirmation_days,
+    )
+    anchored_hy_lc = _build_lifecycles_for_group(
+        close_series_by_type["HY"],
+        benchmark_hist,
+        close_calendar,
+        as_of=close_day,
+        history_days=cfg.lifecycle_history_days,
+        confirmation_days=cfg.lifecycle_confirmation_days,
+    )
+
+    fetcher = intraday_fetcher or fetch_intraday_market_snapshot
+    live_stock_bars: dict[str, list[StockDailyBar]] = {}
+    raw_amounts: dict[str, float] = {}
+    live_bench_close: float | None = None
+    snapshot_error: str | None = None
+    try:
+        snap = fetcher(
+            trade_date=as_of,
+            benchmark_code=benchmark_code,
+            benchmark_market=benchmark_market,
+            now=known_at,
+        )
+        live_bench_close = snap.benchmark_close
+        intraday_meta["quote_count"] = len(snap.stock_quotes)
+        if c_members and i_members and stock_bars and snap.stock_quotes:
+            live_stock_bars, raw_amounts = merge_intraday_stock_bars(
+                stock_bars,
+                snap.stock_quotes,
+                intraday_date=as_of,
+                projection_factor=proj.projection_factor,
+            )
+    except Exception as exc:
+        snapshot_error = f"{type(exc).__name__}: {exc}"
+        intraday_meta["quote_fetch_error"] = snapshot_error
+
+    # Fallback benchmark close to latest available historical benchmark if live index quote failed
+    if live_bench_close is None and benchmark_hist:
+        live_bench_close = benchmark_hist[-1].close
+        intraday_meta["benchmark_fallback_to_prev_close"] = True
+    live_benchmark = append_intraday_benchmark(
+        benchmark_hist,
+        intraday_date=as_of,
+        live_close=live_bench_close,
+    )
+
+    intraday_pit = (
+        "intraday_prev_close_members"
+        if (pit_status == "pit_exact" and live_stock_bars)
+        else (
+            "intraday_static_members_replay"
+            if (pit_status == "static_members_replay" and live_stock_bars)
+            else "intraday_light_index_only"
+        )
+    )
+
+    intraday_payload = build_dual_sector_selection(
+        trade_date=as_of,
+        trading_days=intraday_calendar,
+        concept_series=projected_gn,
+        industry_series=projected_hy,
+        benchmark=live_benchmark,
+        concept_members=c_members if live_stock_bars else {},
+        industry_members=i_members if live_stock_bars else {},
+        stock_bars_by_code=live_stock_bars,
+        concept_lifecycles=anchored_gn_lc,
+        industry_lifecycles=anchored_hy_lc,
         config=cfg,
-        pit_status=pit_status,
+        pit_status=intraday_pit,
         known_at=known_at,
-        report_status="close",
+        report_status="intraday",
+        allow_intraday=True,
+        intraday_meta=intraday_meta,
         source=source,
     )
-    if pit_status == "missing_pit_members":
-        payload["readiness_note"] = (
-            f"缺少 {close_day.isoformat()} 点时成分股快照与个股日线（严禁静默使用当前成分股回填），"
-            "当前仅输出纯指数轻量版双板块排名（concept_light_v1 / industry_light_v1）；"
-            "盘后执行 `members-sync` 后将自动解锁 Jaccard 去重聚类、权重失真校验与四象限强势股观察池。"
+
+    # Attach unscaled raw intraday amount onto candidate rows for transparency
+    for row in intraday_payload.get("candidate_stocks") or []:
+        raw_amt = raw_amounts.get(str(row.get("stock_code", "")))
+        if raw_amt is not None:
+            row["intraday_raw_amount"] = round(raw_amt, 2)
+
+    if not live_stock_bars:
+        reason_parts = []
+        if pit_status == "missing_pit_members":
+            reason_parts.append(f"DuckDB 缺少 {close_day.isoformat()} 收盘成分股与个股日线底座")
+        if snapshot_error:
+            reason_parts.append(f"全A实时快照拉取失败（{snapshot_error}）")
+        elif not intraday_meta.get("quote_count"):
+            reason_parts.append("未获取到全A实时报价快照")
+        intraday_payload["readiness_note"] = (
+            f"盘中仅输出纯指数双板块热度排名（{'；'.join(reason_parts) or '缺少个股实时底座'}），"
+            "尚未生成盘中个股候选池；可点击上方「昨收确认」切换查看上一收盘日完整选股结果。"
         )
-    return payload
+
+    annotate_vs_close_baseline(intraday_payload, preserved_close)
+    intraday_payload["close_baseline"] = preserved_close
+    return intraday_payload
