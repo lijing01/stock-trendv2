@@ -11,8 +11,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
+from ..config import Config
 from .calendar import SHANGHAI, trading_dates
 
 
@@ -76,7 +77,18 @@ def valid_cached_report(
         digest = hashlib.sha256(output.read_bytes()).hexdigest()
     except OSError:
         return None
-    return metadata if metadata.get("report_sha256") == digest else None
+    if metadata.get("report_sha256") != digest:
+        return None
+    hotspots_path = metadata.get("hotspots_path")
+    hotspots_sha256 = metadata.get("hotspots_sha256")
+    if hotspots_path and hotspots_sha256:
+        try:
+            hs_digest = hashlib.sha256(Path(hotspots_path).read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if hs_digest != hotspots_sha256:
+            return None
+    return metadata
 
 
 def _valid_any_cached_report(output: Path, metadata_path: Path) -> dict | None:
@@ -91,6 +103,20 @@ def _valid_any_cached_report(output: Path, metadata_path: Path) -> dict | None:
     return valid_cached_report(
         output, metadata_path, report_status=status, target_date=target
     )
+
+
+def _read_valid_close_hotspots(path: Path) -> dict[str, Any] | None:
+    payload = _read_metadata(path)
+    if not payload:
+        return None
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("report_status") != "close"
+        or not payload.get("trade_date")
+        or not isinstance(payload.get("groups"), dict)
+    ):
+        return None
+    return payload
 
 
 def decide(
@@ -188,22 +214,88 @@ def _atomic_write(path: Path, content: bytes) -> None:
         raise
 
 
-def _publish_pair(output: Path, html: bytes, metadata_path: Path, metadata: bytes) -> None:
-    old_output = output.read_bytes() if output.is_file() else None
-    old_metadata = metadata_path.read_bytes() if metadata_path.is_file() else None
+def _publish_bundle(files: list[tuple[Path, bytes]]) -> None:
+    backups: list[tuple[Path, bytes | None]] = [
+        (path, path.read_bytes() if path.is_file() else None)
+        for path, _ in files
+    ]
     try:
-        _atomic_write(output, html)
-        _atomic_write(metadata_path, metadata)
+        for path, content in files:
+            _atomic_write(path, content)
     except BaseException:
-        if old_output is None:
-            output.unlink(missing_ok=True)
-        else:
-            _atomic_write(output, old_output)
-        if old_metadata is None:
-            metadata_path.unlink(missing_ok=True)
-        else:
-            _atomic_write(metadata_path, old_metadata)
+        for path, old_content in backups:
+            if old_content is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write(path, old_content)
         raise
+
+
+def _publish_pair(output: Path, html: bytes, metadata_path: Path, metadata: bytes) -> None:
+    _publish_bundle([(output, html), (metadata_path, metadata)])
+
+
+def _build_hotspots(
+    raw_dir: Path,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    summary: Mapping[str, Any],
+    *,
+    config: Config,
+    benchmark_path: Path | None,
+    benchmark_name: str | None,
+    breadth_path: Path | None,
+    close_hotspots_path: Path,
+) -> dict[str, Any] | None:
+    if not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
+        return None
+
+    from .hotspots import (
+        build_hotspot_report,
+        compare_close_consistency,
+        preserve_close_hotspots_for_intraday,
+    )
+
+    finished_at = datetime.fromisoformat(str(summary["finished_at"])).astimezone(SHANGHAI)
+    if report_status == "intraday":
+        preserved = _read_valid_close_hotspots(close_hotspots_path)
+        if preserved is not None:
+            close_trade_str = str(preserved.get("trade_date", ""))
+            try:
+                close_trade_date = date.fromisoformat(close_trade_str)
+            except ValueError:
+                close_trade_date = None
+            if close_trade_date is not None and close_trade_date < target_date:
+                same_source = None
+                preserved_raw = (preserved.get("input_batch") or {}).get("raw_dir")
+                if preserved_raw and Path(preserved_raw).is_dir():
+                    try:
+                        same_source = compare_close_consistency(
+                            Path(preserved_raw), raw_dir, close_trade_date
+                        )
+                    except (OSError, ValueError, KeyError):
+                        same_source = None
+                return preserve_close_hotspots_for_intraday(
+                    preserved,
+                    intraday_date=target_date,
+                    intraday_raw_dir=raw_dir,
+                    intraday_summary=summary,
+                    same_source_check=same_source,
+                )
+
+    return build_hotspot_report(
+        raw_dir,
+        calendar,
+        as_of=target_date,
+        report_status=report_status,
+        config=config,
+        benchmark_path=benchmark_path,
+        benchmark_name=benchmark_name,
+        breadth_path=breadth_path,
+        known_at=finished_at,
+        summary=summary,
+    )
 
 
 def _render(
@@ -212,6 +304,7 @@ def _render(
     target_date: date,
     report_status: str,
     summary: dict,
+    hotspots: dict[str, Any] | None = None,
 ) -> str:
     from .rotation_report import load_rankings, render_report
 
@@ -243,6 +336,7 @@ def _render(
         report_status=report_status,
         collection_started_at=started_at,
         collection_finished_at=finished_at,
+        hotspots=hotspots,
     )
 
 
@@ -254,8 +348,15 @@ def run(
     now: datetime | None = None,
     calendar: Iterable[date] | None = None,
     probe_fn: Callable | None = None,
+    benchmark_path: Path | None = None,
+    benchmark_name: str | None = None,
+    breadth_path: Path | None = None,
+    hotspots_output: Path | None = None,
+    close_hotspots_path: Path | None = None,
+    config: Config | None = None,
 ) -> dict:
     now = _shanghai(now)
+    cfg = config or Config()
     calendar_values = sorted(set(calendar if calendar is not None else trading_dates()))
     decision = decide(now, calendar_values, output, metadata_path)
     if decision.action != "generate":
@@ -264,6 +365,8 @@ def run(
     stamp = now.strftime("%Y%m%d-%H%M%S-%f")
     probe_dir = data_root / f"tdx-report-{stamp}"
     old_valid = _valid_any_cached_report(output, metadata_path) is not None
+    resolved_hotspots_output = hotspots_output or output.with_name(f"{output.stem}-hotspots.json")
+    resolved_close_hotspots = close_hotspots_path or output.with_name(f"{output.stem}-hotspots-close.json")
     try:
         if probe_fn is None:
             from sector_rotation.benchmarks.tdx_p0_probe import probe
@@ -271,16 +374,38 @@ def run(
             probe_fn = probe
         summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
         validate_probe_summary(summary)
-        html = _render(
+        hotspots = _build_hotspots(
             probe_dir / "raw",
             calendar_values,
             decision.target_date,
             decision.report_status,
             summary,
+            config=cfg,
+            benchmark_path=benchmark_path,
+            benchmark_name=benchmark_name,
+            breadth_path=breadth_path,
+            close_hotspots_path=resolved_close_hotspots,
         )
+        if hotspots is None:
+            html = _render(
+                probe_dir / "raw",
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+            )
+        else:
+            html = _render(
+                probe_dir / "raw",
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                hotspots,
+            )
         finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
         html_bytes = html.encode("utf-8")
-        metadata = {
+        metadata: dict[str, Any] = {
             "schema_version": 1,
             "report_status": decision.report_status,
             "target_date": decision.target_date.isoformat(),
@@ -296,19 +421,32 @@ def run(
                 for name in ("GN", "HY")
             },
         }
-        _publish_pair(
-            output,
-            html_bytes,
-            metadata_path,
-            json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
+        publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
+        if hotspots is not None:
+            hotspots_bytes = json.dumps(hotspots, ensure_ascii=False, indent=2).encode("utf-8")
+            metadata["hotspots_path"] = str(resolved_hotspots_output)
+            metadata["hotspots_sha256"] = hashlib.sha256(hotspots_bytes).hexdigest()
+            metadata["close_trade_date"] = hotspots.get("trade_date")
+            metadata["catalog_fingerprint"] = hotspots.get("catalog_fingerprint")
+            publish_files.append((resolved_hotspots_output, hotspots_bytes))
+            if decision.report_status == "close":
+                metadata["close_hotspots_path"] = str(resolved_close_hotspots)
+                publish_files.append((resolved_close_hotspots, hotspots_bytes))
+        publish_files.append(
+            (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
-        return {
+        _publish_bundle(publish_files)
+        result = {
             "action": "generated",
             "message": decision.message,
             "output": str(output),
             "metadata": str(metadata_path),
             "report_status": decision.report_status,
         }
+        if hotspots is not None:
+            result["hotspots"] = str(resolved_hotspots_output)
+            result["close_trade_date"] = hotspots.get("trade_date")
+        return result
     except Exception as exc:
         preservation = (
             "已保留上一份有效报告"
@@ -327,9 +465,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output", type=Path, default=Path("reports/sector-rotation-latest.html"))
     parser.add_argument("--metadata", type=Path)
     parser.add_argument("--data-root", type=Path, default=Path("reports"))
+    parser.add_argument("--benchmark", type=Path, help="可选；含 trade_date,close,available_at 的宽基基准 CSV")
+    parser.add_argument("--benchmark-name", help="基准名称")
+    parser.add_argument("--breadth", type=Path, help="可选；成分广度 CSV")
+    parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
     args = parser.parse_args(argv)
     metadata = args.metadata or args.output.with_suffix(".json")
-    result = run(args.output, metadata, args.data_root)
+    result = run(
+        args.output,
+        metadata,
+        args.data_root,
+        benchmark_path=args.benchmark,
+        benchmark_name=args.benchmark_name,
+        breadth_path=args.breadth,
+        hotspots_output=args.hotspots_output,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["action"] in {"failed", "unavailable"}:
         print(result["message"], file=sys.stderr)
