@@ -329,3 +329,140 @@ def test_runner_publishes_close_hotspots_and_preserves_them_during_intraday(tmp_
     assert rotation_runner.valid_cached_report(
         output, metadata, report_status="intraday", target_date=intraday_day
     )
+
+
+def test_auto_sync_close_runs_benchmark_and_members_only_on_close(tmp_path, monkeypatch):
+    output = tmp_path / "latest.html"
+    metadata = tmp_path / "latest.json"
+    bench_csv = tmp_path / "benchmark_csi300.csv"
+    db_file = tmp_path / "sector_rotation.duckdb"
+    events = []
+
+    def fake_bench(path, *, code, market, bars, now):
+        events.append(("bench", path, code, market, bars))
+        return {"code": code, "output": str(path), "rows_written": bars}
+
+    def fake_members(db_path, *, trade_date, trading_days, bars, raw_snapshot_dir, now):
+        events.append(("members", db_path, trade_date, bars, raw_snapshot_dir.name))
+        return {
+            "pit_status": "pit_exact",
+            "stocks_succeeded": 100,
+            "stocks_failed": 0,
+            "breadth_rows_written": 20,
+        }
+
+    def make_probe(now_dt):
+        def _probe(output_dir, board_types, **kwargs):
+            events.append(("probe", now_dt.hour))
+            (output_dir / "raw").mkdir(parents=True, exist_ok=True)
+            return _complete_summary(now_dt)
+        return _probe
+
+    monkeypatch.setattr(rotation_runner, "_render", lambda *args: "<html>ok</html>")
+
+    # 1. Intraday: auto_sync_close must NOT run benchmark-sync or members-sync
+    intraday_now = datetime(2026, 12, 8, 10, 0, tzinfo=TZ)
+    res_intra = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=intraday_now,
+        calendar=CALENDAR,
+        probe_fn=make_probe(intraday_now),
+        benchmark_path=bench_csv,
+        benchmark_name="CSI300",
+        db_path=db_file,
+        auto_sync_close=True,
+        benchmark_sync_fn=fake_bench,
+        members_sync_fn=fake_members,
+    )
+    assert res_intra["action"] == "generated"
+    assert events == [("probe", 10)]
+    assert "benchmark_sync" not in res_intra
+    assert "members_sync" not in res_intra
+
+    # 2. Close: runs bench -> members -> probe in order
+    events.clear()
+    close_now = datetime(2026, 12, 8, 16, 10, tzinfo=TZ)
+    res_close = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=close_now,
+        calendar=CALENDAR,
+        probe_fn=make_probe(close_now),
+        benchmark_path=bench_csv,
+        benchmark_name="CSI300",
+        db_path=db_file,
+        auto_sync_close=True,
+        benchmark_sync_fn=fake_bench,
+        members_sync_fn=fake_members,
+    )
+    assert res_close["action"] == "generated"
+    assert [e[0] for e in events] == ["bench", "members", "probe"]
+    assert events[0][1:] == (bench_csv, "000300", 1, 120)
+    assert events[1][2:] == (date(2026, 12, 8), 80, "members-20261208")
+    assert res_close["benchmark_sync"]["code"] == "000300"
+    assert res_close["members_sync"]["action"] == "synced"
+
+    # 3. Close again when PIT already present in DB + force=True: reuses DB without re-running members_sync
+    events.clear()
+    monkeypatch.setattr(rotation_runner, "_has_pit_members_and_stocks", lambda *a, **kw: True)
+    res_force = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=close_now,
+        calendar=CALENDAR,
+        probe_fn=make_probe(close_now),
+        benchmark_path=bench_csv,
+        benchmark_name="CSI300",
+        db_path=db_file,
+        auto_sync_close=True,
+        force=True,
+        benchmark_sync_fn=fake_bench,
+        members_sync_fn=fake_members,
+    )
+    assert res_force["action"] == "generated"
+    assert [e[0] for e in events] == ["bench", "probe"]
+    assert res_force["members_sync"]["action"] == "reused"
+
+
+def test_auto_sync_close_upgrades_cached_missing_pit_report(tmp_path, monkeypatch):
+    output = tmp_path / "latest.html"
+    metadata = tmp_path / "latest.json"
+    close_now = datetime(2026, 12, 8, 16, 10, tzinfo=TZ)
+    html = b"<html>old close without pit</html>"
+    output.write_bytes(html)
+    metadata.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "report_status": "close",
+            "target_date": "2026-12-08",
+            "finished_at": close_now.isoformat(),
+            "report_sha256": hashlib.sha256(html).hexdigest(),
+            "selection_pit_status": "missing_pit_members",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(rotation_runner, "_render", lambda *args: "<html>upgraded</html>")
+    monkeypatch.setattr(rotation_runner, "_has_pit_members_and_stocks", lambda *a, **kw: True)
+
+    def fake_probe(output_dir, board_types, **kwargs):
+        (output_dir / "raw").mkdir(parents=True)
+        return _complete_summary(close_now)
+
+    res = rotation_runner.run(
+        output,
+        metadata,
+        tmp_path / "data",
+        now=close_now,
+        calendar=CALENDAR,
+        probe_fn=fake_probe,
+        benchmark_path=tmp_path / "b.csv",
+        db_path=tmp_path / "d.duckdb",
+        auto_sync_close=True,
+        benchmark_sync_fn=lambda *a, **kw: {"code": "000300", "rows_written": 120},
+    )
+    assert res["action"] == "generated"
+    assert output.read_text(encoding="utf-8") == "<html>upgraded</html>"

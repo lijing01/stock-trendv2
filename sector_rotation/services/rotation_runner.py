@@ -408,6 +408,92 @@ def _render(
     )
 
 
+DEFAULT_BENCHMARK_CSV = Path("data/benchmark_csi300.csv")
+DEFAULT_BENCHMARK_NAME = "CSI300"
+DEFAULT_BENCHMARK_CODE = "000300"
+DEFAULT_BENCHMARK_MARKET = 1
+DEFAULT_BENCHMARK_BARS = 120
+DEFAULT_MEMBERS_BARS = 80
+
+
+def _has_pit_members_and_stocks(
+    db_path: Path,
+    trade_date: date,
+    *,
+    source: str = "tdx",
+    known_at: datetime | None = None,
+) -> bool:
+    """Check whether DuckDB already stores exact PIT members and stock daily bars for trade_date."""
+    if not db_path.is_file():
+        return False
+    from ..storage.repository import SectorRepository
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        c_df, c_pit = repo.sector_members_on_date(
+            source, "concept", trade_date, as_of=known_at, allow_static_members_replay=False
+        )
+        i_df, i_pit = repo.sector_members_on_date(
+            source, "industry", trade_date, as_of=known_at, allow_static_members_replay=False
+        )
+        if c_pit != "pit_exact" or i_pit != "pit_exact" or c_df.empty or i_df.empty:
+            return False
+        stock_df = repo.stock_daily_history(source, [trade_date], as_of=known_at)
+        return not stock_df.empty
+    except Exception:
+        return False
+    finally:
+        repo.close()
+
+
+def _default_benchmark_sync(
+    output_path: Path,
+    *,
+    code: str,
+    market: int,
+    bars: int,
+    now: datetime,
+) -> dict[str, Any]:
+    from .benchmark_sync import sync_benchmark_csv
+
+    return sync_benchmark_csv(
+        output_path,
+        code=code,
+        market=market,
+        bars=bars,
+        now=now,
+    )
+
+
+def _default_members_sync(
+    db_path: Path,
+    *,
+    trade_date: date,
+    trading_days: list[date],
+    bars: int,
+    raw_snapshot_dir: Path,
+    now: datetime,
+    source: str = "tdx",
+) -> dict[str, Any]:
+    from ..storage.repository import SectorRepository
+    from .members_sync import sync_members_and_stocks
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    repo = SectorRepository(db_path, read_only=False)
+    try:
+        return sync_members_and_stocks(
+            repo,
+            trade_date=trade_date,
+            trading_days=trading_days,
+            source=source,
+            bars=bars,
+            now=now,
+            raw_snapshot_dir=raw_snapshot_dir,
+        )
+    finally:
+        repo.close()
+
+
 def run(
     output: Path,
     metadata_path: Path,
@@ -427,11 +513,40 @@ def run(
     close_selection_path: Path | None = None,
     allow_static_members_replay: bool = False,
     config: Config | None = None,
+    auto_sync_close: bool = False,
+    force: bool = False,
+    force_members_sync: bool = False,
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    benchmark_market: int = DEFAULT_BENCHMARK_MARKET,
+    benchmark_bars: int = DEFAULT_BENCHMARK_BARS,
+    members_bars: int = DEFAULT_MEMBERS_BARS,
+    members_raw_dir: Path | None = None,
+    benchmark_sync_fn: Callable | None = None,
+    members_sync_fn: Callable | None = None,
 ) -> dict:
     now = _shanghai(now)
     cfg = config or Config()
     calendar_values = sorted(set(calendar if calendar is not None else trading_dates()))
     decision = decide(now, calendar_values, output, metadata_path)
+
+    if decision.action == "reuse" and decision.report_status == "close" and auto_sync_close:
+        cached_meta = _read_metadata(metadata_path) or {}
+        if cached_meta.get("selection_pit_status") != "pit_exact" and decision.target_date == now.date():
+            decision = Decision(
+                "generate",
+                "close",
+                decision.target_date,
+                "已有盘后报告缺少完整双板块点时数据，重新补齐并生成",
+            )
+
+    if force and decision.action == "reuse" and decision.target_date == now.date():
+        decision = Decision(
+            "generate",
+            decision.report_status,
+            decision.target_date,
+            f"强制刷新当日{('盘后' if decision.report_status == 'close' else '盘中')}报告",
+        )
+
     if decision.action != "generate":
         return {"action": decision.action, "message": decision.message, "output": str(output)}
 
@@ -442,7 +557,74 @@ def run(
     resolved_close_hotspots = close_hotspots_path or output.with_name(f"{output.stem}-hotspots-close.json")
     resolved_selection_output = selection_output or output.with_name(f"{output.stem}-selection.json")
     resolved_close_selection = close_selection_path or output.with_name(f"{output.stem}-selection-close.json")
+
+    effective_benchmark_path = benchmark_path
+    effective_benchmark_name = benchmark_name
+    effective_db_path = db_path
+    benchmark_sync_info: dict[str, Any] | None = None
+    members_sync_info: dict[str, Any] | None = None
+
     try:
+        if auto_sync_close and decision.report_status == "close" and decision.target_date is not None:
+            effective_benchmark_path = benchmark_path or (
+                Path(cfg.benchmark_csv) if cfg.benchmark_csv else DEFAULT_BENCHMARK_CSV
+            )
+            effective_benchmark_name = benchmark_name or (
+                cfg.benchmark_name if cfg.benchmark_name != "configured_benchmark" else DEFAULT_BENCHMARK_NAME
+            )
+            effective_db_path = db_path or Path(cfg.db_path)
+
+            run_bench_sync = benchmark_sync_fn or _default_benchmark_sync
+            benchmark_sync_info = run_bench_sync(
+                effective_benchmark_path,
+                code=benchmark_code,
+                market=benchmark_market,
+                bars=benchmark_bars,
+                now=now,
+            )
+
+            resolved_members_dir = members_raw_dir or (
+                data_root / f"members-{decision.target_date.strftime('%Y%m%d')}"
+            )
+            already_synced = (
+                not force_members_sync
+                and _has_pit_members_and_stocks(
+                    effective_db_path, decision.target_date, source="tdx", known_at=now
+                )
+            )
+            if already_synced:
+                members_sync_info = {
+                    "action": "reused",
+                    "trade_date": decision.target_date.isoformat(),
+                    "db_path": str(effective_db_path),
+                    "pit_status": "pit_exact",
+                }
+            else:
+                run_members_sync = members_sync_fn or _default_members_sync
+                sync_res = run_members_sync(
+                    effective_db_path,
+                    trade_date=decision.target_date,
+                    trading_days=calendar_values,
+                    bars=members_bars,
+                    raw_snapshot_dir=resolved_members_dir,
+                    now=now,
+                )
+                if (
+                    sync_res.get("stocks_succeeded", 0) == 0
+                    or sync_res.get("breadth_rows_written", 0) == 0
+                ):
+                    raise RuntimeError("members-sync 未写入有效的个股日线或板块广度数据")
+                members_sync_info = {
+                    "action": "synced",
+                    "trade_date": decision.target_date.isoformat(),
+                    "db_path": str(effective_db_path),
+                    "pit_status": sync_res.get("pit_status", "pit_exact"),
+                    "stocks_succeeded": sync_res.get("stocks_succeeded"),
+                    "stocks_failed": sync_res.get("stocks_failed", 0),
+                    "breadth_rows_written": sync_res.get("breadth_rows_written"),
+                    "raw_dir": str(resolved_members_dir),
+                }
+
         if probe_fn is None:
             from sector_rotation.benchmarks.tdx_p0_probe import probe
 
@@ -456,8 +638,8 @@ def run(
             decision.report_status,
             summary,
             config=cfg,
-            benchmark_path=benchmark_path,
-            benchmark_name=benchmark_name,
+            benchmark_path=effective_benchmark_path,
+            benchmark_name=effective_benchmark_name,
             breadth_path=breadth_path,
             close_hotspots_path=resolved_close_hotspots,
         )
@@ -469,8 +651,8 @@ def run(
             summary,
             config=cfg,
             selection_path=selection_path,
-            db_path=db_path,
-            benchmark_path=benchmark_path,
+            db_path=effective_db_path,
+            benchmark_path=effective_benchmark_path,
             close_selection_path=resolved_close_selection,
             allow_static_members_replay=allow_static_members_replay,
         )
@@ -543,13 +725,17 @@ def run(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
         _publish_bundle(publish_files)
-        result = {
+        result: dict[str, Any] = {
             "action": "generated",
             "message": decision.message,
             "output": str(output),
             "metadata": str(metadata_path),
             "report_status": decision.report_status,
         }
+        if benchmark_sync_info is not None:
+            result["benchmark_sync"] = benchmark_sync_info
+        if members_sync_info is not None:
+            result["members_sync"] = members_sync_info
         if hotspots is not None:
             result["hotspots"] = str(resolved_hotspots_output)
             result["close_trade_date"] = hotspots.get("trade_date")
@@ -571,16 +757,29 @@ def run(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="按交易状态生成或复用五日板块轮动报告")
+    cfg = Config()
+    default_bench = Path(cfg.benchmark_csv) if cfg.benchmark_csv else DEFAULT_BENCHMARK_CSV
+    default_bench_name = (
+        cfg.benchmark_name if cfg.benchmark_name != "configured_benchmark" else DEFAULT_BENCHMARK_NAME
+    )
+    parser = argparse.ArgumentParser(description="按交易状态生成或复用五日板块轮动报告（盘后自动同步沪深300基准与点时成分股）")
     parser.add_argument("--output", type=Path, default=Path("reports/sector-rotation-latest.html"))
     parser.add_argument("--metadata", type=Path)
     parser.add_argument("--data-root", type=Path, default=Path("reports"))
-    parser.add_argument("--benchmark", type=Path, help="可选；含 trade_date,close,available_at 的宽基基准 CSV")
-    parser.add_argument("--benchmark-name", help="基准名称")
+    parser.add_argument("--benchmark", type=Path, default=default_bench, help="宽基基准 CSV（默认 data/benchmark_csi300.csv）")
+    parser.add_argument("--benchmark-name", default=default_bench_name, help="基准名称（默认 CSI300）")
+    parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE, help="自动同步基准时的指数代码（默认 000300）")
+    parser.add_argument("--benchmark-market", type=int, choices=[0, 1], default=DEFAULT_BENCHMARK_MARKET, help="自动同步基准时的市场代码（默认 1=上交所）")
+    parser.add_argument("--benchmark-bars", type=int, default=DEFAULT_BENCHMARK_BARS, help="自动同步基准日线根数（默认 120）")
     parser.add_argument("--breadth", type=Path, help="可选；成分广度 CSV")
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
     parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径")
-    parser.add_argument("--db", type=Path, help="可选；含点时成分股与个股日线的 DuckDB 数据库路径")
+    parser.add_argument("--db", type=Path, default=Path(cfg.db_path), help="点时成分股与个股日线的 DuckDB 路径（默认 data/sector_rotation.duckdb）")
+    parser.add_argument("--members-bars", type=int, default=DEFAULT_MEMBERS_BARS, help="自动执行 members-sync 时的个股日线根数（默认 80）")
+    parser.add_argument("--members-raw-dir", type=Path, help="可选；自动执行 members-sync 时的原始快照目录（默认 <data-root>/members-YYYYMMDD）")
+    parser.add_argument("--skip-close-sync", action="store_true", help="跳过盘后自动 benchmark-sync 与 members-sync")
+    parser.add_argument("--force", action="store_true", help="忽略当日报告缓存，强制重新生成报告")
+    parser.add_argument("--force-members-sync", action="store_true", help="即使当日 DuckDB 已有 pit_exact 快照也强制重跑 members-sync")
     parser.add_argument("--allow-static-members-replay", action="store_true", help="显式允许静态成分股回放并强制标注 static_members_replay")
     parser.add_argument("--selection-output", type=Path, help="可选；同批次双板块选股 JSON 输出路径")
     args = parser.parse_args(argv)
@@ -597,6 +796,15 @@ def main(argv: list[str] | None = None) -> None:
         db_path=args.db,
         selection_output=args.selection_output,
         allow_static_members_replay=args.allow_static_members_replay,
+        config=cfg,
+        auto_sync_close=not args.skip_close_sync,
+        force=args.force,
+        force_members_sync=args.force_members_sync,
+        benchmark_code=args.benchmark_code,
+        benchmark_market=args.benchmark_market,
+        benchmark_bars=args.benchmark_bars,
+        members_bars=args.members_bars,
+        members_raw_dir=args.members_raw_dir,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["action"] in {"failed", "unavailable"}:

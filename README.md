@@ -68,16 +68,20 @@ sector_rotation/
 ### 3.1 生成 / 刷新五日热点轮动与选股报告（推荐统一入口）
 
 ```bash
-python -m sector_rotation.services.rotation_runner \
-  --benchmark <宽基基准.csv> \
-  --benchmark-name CSI300 \
-  --db data/sector_rotation.duckdb
+# 一键执行：盘后自动完成 ① 沪深300基准CSV更新 → ② 点时成分股与个股日线采集(members-sync) → ③ 报告生成与原子发布
+python -m sector_rotation.services.rotation_runner
 ```
 
+常用可选参数：
+- `--force`：忽略当日缓存，强制重新生成报告（已写入 DuckDB 的当日 `pit_exact` 快照默认直接复用）
+- `--force-members-sync`：强制重跑当日 `members-sync`
+- `--skip-close-sync`：跳过盘后自动基准与成分股同步
+- `--benchmark <csv>` / `--benchmark-name CSI300` / `--db data/sector_rotation.duckdb`：自定义基准或数据库路径（默认已指向沪深 300 与 `data/sector_rotation.duckdb`）
+
 交易时段行为：
-- **交易日 9:30–15:00（盘中）**：生成带「盘中」标识的五日榜（5 分钟内直接复用缓存）；**收盘热点、生命周期轨迹与双板块选股池严格保持最近收盘批次**，不使用盘中未收盘价格重算。
+- **交易日 9:30–15:00（盘中）**：仅更新带「盘中」标识的五日榜（5 分钟内复用缓存），**不执行** `benchmark-sync` 与 `members-sync`；**收盘热点、生命周期轨迹与双板块选股池严格保持最近收盘批次**。
 - **交易日 15:00–16:00**：收盘待确认窗口，保留最近有效盘中或盘后报告。
-- **交易日 16:00 后（盘后）**：缺少当日有效盘后报告时采集并原子发布 HTML、`*-hotspots.json`、`*-selection.json` 及 SHA256 校验元数据；刷新失败自动保留上一份有效报告。
+- **交易日 16:00 后（盘后）**：缺少当日完整 `pit_exact` 盘后报告时，自动串行执行 `benchmark-sync`（沪深 300）、`members-sync`（当日尚未同步时）与板块采集，原子发布 HTML、`*-hotspots.json`、`*-selection.json` 及 SHA256 校验元数据；刷新失败自动保留上一份有效报告。
 - 默认输出：`reports/sector-rotation-latest.html`（及同名 `.json`、`-hotspots.json`、`-selection.json`）。
 
 ### 3.2 离线基于已有原始批次生成报告
