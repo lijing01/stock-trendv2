@@ -79,7 +79,9 @@ python -m sector_rotation.services.rotation_runner
 - `--benchmark <csv>` / `--benchmark-name CSI300` / `--db data/sector_rotation.duckdb`：自定义基准或数据库路径（默认已指向沪深 300 与 `data/sector_rotation.duckdb`）
 
 交易时段行为：
-- **交易日 9:30–15:00（盘中）**：仅更新带「盘中」标识的五日榜（5 分钟内复用缓存），**不执行** `benchmark-sync` 与 `members-sync`；**收盘热点、生命周期轨迹与双板块选股池严格保持最近收盘批次**。
+- **交易日 9:30–15:00（盘中）**：
+  - 生成带「盘中」标识的五日榜（5 分钟内直接复用缓存）；
+  - **盘中实时双板块共振选股池（研究观察）**：基于 DuckDB 最近已确认收盘成分股/个股日线底座 + 全市场 A 股实时快照（~1.6s）+ 沪深 300 实时价格，在**内存态**按已开盘分钟数折算全天成交额（`240 / max(elapsed, 15)`，避免早盘放量与权重失真误杀，`09:30–09:45` 额外展示早盘高波动提示），页面提供**胶囊按钮一键切换「盘中实时 / 昨收确认」两个 Tab**，且绝不污染 DuckDB 正式收盘库。
 - **交易日 15:00–16:00**：收盘待确认窗口，保留最近有效盘中或盘后报告。
 - **交易日 16:00 后（盘后）**：缺少当日完整 `pit_exact` 盘后报告时，自动串行执行 `benchmark-sync`（沪深 300）、`members-sync`（当日尚未同步时）与板块采集，原子发布 HTML、`*-hotspots.json`、`*-selection.json` 及 SHA256 校验元数据；刷新失败自动保留上一份有效报告。
 - 默认输出：`reports/sector-rotation-latest.html`（及同名 `.json`、`-hotspots.json`、`-selection.json`）。

@@ -333,6 +333,9 @@ def _build_selection(
     benchmark_path: Path | None,
     close_selection_path: Path,
     allow_static_members_replay: bool,
+    intraday_fetcher: Callable | None = None,
+    benchmark_code: str = "000300",
+    benchmark_market: int = 1,
 ) -> dict[str, Any] | None:
     if not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
         return None
@@ -340,27 +343,21 @@ def _build_selection(
     from .stock_selector import resolve_selection_for_report
 
     finished_at = datetime.fromisoformat(str(summary["finished_at"])).astimezone(SHANGHAI)
-    if report_status == "intraday" and selection_path is None:
-        preserved = _read_valid_close_selection(close_selection_path)
-        if preserved is not None:
-            try:
-                close_trade_date = date.fromisoformat(str(preserved.get("trade_date", "")))
-            except ValueError:
-                close_trade_date = None
-            if close_trade_date is not None and close_trade_date < target_date:
-                return preserved
-
     return resolve_selection_for_report(
         raw_dir,
         calendar,
         as_of=target_date,
         report_status=report_status,
         selection_path=selection_path,
+        close_selection_path=close_selection_path,
         db_path=db_path,
         benchmark_path=benchmark_path,
         allow_static_members_replay=allow_static_members_replay,
         known_at=finished_at,
         config=config,
+        intraday_fetcher=intraday_fetcher,
+        benchmark_code=benchmark_code,
+        benchmark_market=benchmark_market,
     )
 
 
@@ -523,6 +520,7 @@ def run(
     members_raw_dir: Path | None = None,
     benchmark_sync_fn: Callable | None = None,
     members_sync_fn: Callable | None = None,
+    intraday_fetcher: Callable | None = None,
 ) -> dict:
     now = _shanghai(now)
     cfg = config or Config()
@@ -655,6 +653,9 @@ def run(
             benchmark_path=effective_benchmark_path,
             close_selection_path=resolved_close_selection,
             allow_static_members_replay=allow_static_members_replay,
+            intraday_fetcher=intraday_fetcher,
+            benchmark_code=benchmark_code,
+            benchmark_market=benchmark_market,
         )
         if hotspots is None and selection is None:
             html = _render(
