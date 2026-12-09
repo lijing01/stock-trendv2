@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TYPE_LABELS = {"GN": "概念板块", "HY": "行业板块"}
+RANKING_DISPLAY_TOP = 15
+CONCEPT_HOTSPOT_DISPLAY_LIMIT = 20
 ROLE_META = {
     "candidate": ("持续候选", "role-cand"),
     "basic": ("基础观察", "role-basic"),
@@ -440,12 +442,17 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
             f'原因：{escape(issues)}。</div></div>'
         )
 
+    display_limit = CONCEPT_HOTSPOT_DISPLAY_LIMIT if type_name == "GN" else None
+
+    def _cap_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return list(items[:display_limit]) if display_limit is not None else list(items)
+
     if mode == "basic_observation":
         rows = group.get("unified_rows")
         if rows is None:
             rows = _merge_unified_rows_fallback(group, model_key=None)
         table_html = _render_unified_table(
-            rows,
+            _cap_rows(rows),
             table_id=f"hs-{type_name}-basic",
             is_basic=True,
             primary_role="basic",
@@ -463,7 +470,7 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
 
     model_switch_html = ""
     tables_html = _render_unified_table(
-        light_rows,
+        _cap_rows(light_rows),
         table_id=f"hs-{type_name}-light_v1",
         is_basic=False,
         primary_role="candidate",
@@ -481,7 +488,7 @@ def _render_hotspot_group_section(hotspots: Mapping[str, Any], type_name: str) -
             "</div>"
         )
         tables_html += _render_unified_table(
-            full_rows,
+            _cap_rows(full_rows),
             table_id=f"hs-{type_name}-full_v1",
             is_basic=False,
             primary_role="candidate",
@@ -789,9 +796,9 @@ def render_report(
     intraday_date = target_dates[-1] if report_status == "intraday" and target_dates else None
     status_label = "盘中" if report_status == "intraday" else "盘后"
     subtitle = (
-        "最近五个交易日（最新为盘中） · 每日 Top 20 · 最新日期靠左"
+        f"最近五个交易日（最新为盘中） · 每日 Top {RANKING_DISPLAY_TOP} · 最新日期靠左"
         if report_status == "intraday"
-        else "最近五个已收盘交易日 · 每日 Top 20 · 最新日期靠左"
+        else f"最近五个已收盘交易日 · 每日 Top {RANKING_DISPLAY_TOP} · 最新日期靠左"
     )
 
     def format_time(value: datetime) -> str:
@@ -811,7 +818,10 @@ def render_report(
             f'<div class="metric"><span>{day:%m-%d}</span><strong>{coverage[type_name][day][0]}/{coverage[type_name][day][1]}</strong><small>有效/目录</small></div>'
             for day in dates
         )
-        row_count = max((len(rankings[type_name][day]) for day in dates), default=0)
+        row_count = min(
+            max((len(rankings[type_name][day]) for day in dates), default=0),
+            RANKING_DISPLAY_TOP,
+        )
         body = []
         for index in range(row_count):
             cells = []
