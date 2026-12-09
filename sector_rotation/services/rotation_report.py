@@ -601,11 +601,15 @@ def _render_single_selection_view(
         else "无"
     )
 
+    pat_uptrend = sum(1 for row in candidates if row.get("pattern_type") == "uptrend")
+    pat_pullback = sum(1 for row in candidates if row.get("pattern_type") == "surge_pullback")
+    pat_both = sum(1 for row in candidates if row.get("pattern_type") == "uptrend_pullback")
     detail_lines = [
         f'<li><b>四象限分布：</b>双板块共振 {q_counts.get("dual_resonance", 0)} · '
         f'纯题材驱动 {q_counts.get("concept_only", 0)} · '
         f'行业独立走强 {q_counts.get("industry_only", 0)} · '
         f'双弱无主线 {q_counts.get("both_weak", 0)}。</li>',
+        f'<li><b>观察池形态分布：</b>趋势+回踩 {pat_both} · 延续上涨 {pat_uptrend} · 缩量回踩 {pat_pullback}。</li>',
         f'<li><b>权重失真剔除：</b>共 {len(distorted)} 个板块'
         + (
             "（" + "；".join(
@@ -633,6 +637,25 @@ def _render_single_selection_view(
             win_label = str(row.get("lifecycle_window_label", "—"))
             ratio = row.get("up_down_amount_ratio")
             ratio_txt = f"涨跌额比 {ratio:.2f}x" if ratio is not None else "纯上涨放量"
+            pattern_type = str(row.get("pattern_type") or "")
+            pattern_label = str(row.get("pattern_label") or "")
+            pattern_badge = ""
+            if pattern_label and pattern_type != "none":
+                pat_cls = (
+                    "role-cand"
+                    if pattern_type == "uptrend_pullback"
+                    else "role-launch"
+                    if pattern_type == "surge_pullback"
+                    else "role-basic"
+                )
+                pattern_badge = f' <span class="role {pat_cls}">{escape(pattern_label)}</span>'
+            pb_days = row.get("pullback_days")
+            pb_retr = row.get("pullback_retracement")
+            pb_vol = row.get("pullback_vol_ratio")
+            if pb_days is not None and pb_retr is not None and pb_vol is not None:
+                pb_txt = f" · 回踩{int(pb_days)}日 撤{float(pb_retr) * 100:.0f}% 缩{float(pb_vol):.2f}x"
+            else:
+                pb_txt = ""
             vs_label = row.get("vs_close_label")
             vs_status = row.get("vs_close_status")
             vs_badge = ""
@@ -654,13 +677,13 @@ def _render_single_selection_view(
                 f'<small class="sub">概:{escape(c_stage)} · 行:{escape(i_stage)}</small></div></td>'
                 f'<td><div class="cell-stack"><b>RS {_fmt_num(row.get("stock_rs"), 1)}</b>'
                 f'<small class="sub">{_fmt_pct_span(row.get("r5"))} / {_fmt_pct_span(row.get("r10"))}</small></div></td>'
-                f'<td><div class="cell-stack"><span>{_fmt_pct_span(row.get("pct_change"))}</span>'
-                f'<small class="sub">{escape(ratio_txt)}</small></div></td>'
+                f'<td><div class="cell-stack"><span>{_fmt_pct_span(row.get("pct_change"))}{pattern_badge}</span>'
+                f'<small class="sub">{escape(ratio_txt + pb_txt)}</small></div></td>'
                 "</tr>"
             )
         body_html = "".join(rows_html)
 
-    day_header = "盘中 / 量价健康" if view_mode == "intraday" else "当日 / 量价健康"
+    day_header = "盘中 / 形态与量价" if view_mode == "intraday" else "当日 / 形态与量价"
     return (
         f'{"".join(warnings)}'
         f'<div class="hs-summary">{"".join(summary_items)}'

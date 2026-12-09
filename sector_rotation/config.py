@@ -47,6 +47,14 @@ class Config:
     stock_amount_window_days: int = int(os.getenv('STOCK_AMOUNT_WINDOW_DAYS', '10'))
     stock_climax_vol_ratio: float = float(os.getenv('STOCK_CLIMAX_VOL_RATIO', '2.0'))
     stock_climax_drop_pct: float = float(os.getenv('STOCK_CLIMAX_DROP_PCT', '-0.05'))
+    stock_surge_lookback_days: int = int(os.getenv('STOCK_SURGE_LOOKBACK_DAYS', '5'))
+    stock_surge_min_return: float = float(os.getenv('STOCK_SURGE_MIN_RETURN', '0.08'))
+    stock_surge_avg_vol_ratio: float = float(os.getenv('STOCK_SURGE_AVG_VOL_RATIO', '1.30'))
+    stock_surge_peak_vol_ratio: float = float(os.getenv('STOCK_SURGE_PEAK_VOL_RATIO', '1.50'))
+    stock_pullback_max_days: int = int(os.getenv('STOCK_PULLBACK_MAX_DAYS', '5'))
+    stock_pullback_max_vol_ratio: float = float(os.getenv('STOCK_PULLBACK_MAX_VOL_RATIO', '0.75'))
+    stock_pullback_today_max_vol_ratio: float = float(os.getenv('STOCK_PULLBACK_TODAY_MAX_VOL_RATIO', '0.80'))
+    stock_pullback_max_retracement: float = float(os.getenv('STOCK_PULLBACK_MAX_RETRACEMENT', '0.50'))
     stock_max_candidates: int = int(os.getenv('STOCK_MAX_CANDIDATES', '50'))
 
     def prepare(self):
@@ -88,6 +96,14 @@ class Config:
             "stock_amount_window_days": self.stock_amount_window_days,
             "stock_climax_vol_ratio": self.stock_climax_vol_ratio,
             "stock_climax_drop_pct": self.stock_climax_drop_pct,
+            "stock_surge_lookback_days": self.stock_surge_lookback_days,
+            "stock_surge_min_return": self.stock_surge_min_return,
+            "stock_surge_avg_vol_ratio": self.stock_surge_avg_vol_ratio,
+            "stock_surge_peak_vol_ratio": self.stock_surge_peak_vol_ratio,
+            "stock_pullback_max_days": self.stock_pullback_max_days,
+            "stock_pullback_max_vol_ratio": self.stock_pullback_max_vol_ratio,
+            "stock_pullback_today_max_vol_ratio": self.stock_pullback_today_max_vol_ratio,
+            "stock_pullback_max_retracement": self.stock_pullback_max_retracement,
             "stock_max_candidates": self.stock_max_candidates,
             "defaults_status": "research_unverified_defaults",
         }

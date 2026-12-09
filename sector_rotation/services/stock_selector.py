@@ -45,6 +45,23 @@ WINDOW_PRIORITY = {
 }
 
 
+PATTERN_LABELS = {
+    "uptrend": "延续上涨",
+    "surge_pullback": "缩量回踩",
+    "uptrend_pullback": "趋势+回踩",
+    "none": "未满足",
+}
+
+
+@dataclass(frozen=True)
+class _PullbackEvaluation:
+    passed: bool
+    surge_return: float | None = None
+    pullback_days: int | None = None
+    retracement: float | None = None
+    pullback_vol_ratio: float | None = None
+
+
 @dataclass(frozen=True)
 class StockScreenResult:
     stock_code: str
@@ -70,6 +87,14 @@ class StockScreenResult:
     up_down_amount_ratio: float | None
     volume_price_healthy: bool
     high_volume_bearish: bool
+    pullback_passed: bool = False
+    structure_passed: bool = False
+    pattern_type: str = "none"
+    pattern_label: str = "未满足"
+    surge_return: float | None = None
+    pullback_days: int | None = None
+    pullback_retracement: float | None = None
+    pullback_vol_ratio: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +114,22 @@ class StockScreenResult:
             "ma10": round(self.ma10, 4) if self.ma10 is not None else None,
             "ma20": round(self.ma20, 4) if self.ma20 is not None else None,
             "trend_passed": self.trend_passed,
+            "pullback_passed": self.pullback_passed,
+            "structure_passed": self.structure_passed,
+            "pattern_type": self.pattern_type,
+            "pattern_label": self.pattern_label,
+            "surge_return": round(self.surge_return, 4) if self.surge_return is not None else None,
+            "pullback_days": self.pullback_days,
+            "pullback_retracement": (
+                round(self.pullback_retracement, 4)
+                if self.pullback_retracement is not None
+                else None
+            ),
+            "pullback_vol_ratio": (
+                round(self.pullback_vol_ratio, 3)
+                if self.pullback_vol_ratio is not None
+                else None
+            ),
             "up_day_avg_amount": self.up_day_avg_amount,
             "down_day_avg_amount": self.down_day_avg_amount,
             "up_down_amount_ratio": (
@@ -153,6 +194,199 @@ def _quantile(values: Sequence[float], q: float) -> float | None:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
+def _evaluate_surge_pullback(
+    by_day: Mapping[date, StockDailyBar],
+    days: Sequence[date],
+    *,
+    close_val: float | None,
+    today_amt: float | None,
+    ma20: float | None,
+    prev_ma20: float | None,
+    surge_lookback_days: int = 5,
+    surge_min_return: float = 0.08,
+    surge_avg_vol_ratio: float = 1.30,
+    surge_peak_vol_ratio: float = 1.50,
+    pullback_max_days: int = 5,
+    pullback_max_vol_ratio: float = 0.75,
+    pullback_today_max_vol_ratio: float = 0.80,
+    pullback_max_retracement: float = 0.50,
+    climax_drop_pct: float = -0.05,
+    ma20_min_slope_ratio: float = 0.998,
+) -> _PullbackEvaluation:
+    """Detect 'prior volume-backed surge followed by low-volume pullback' holding MA20 support."""
+    if close_val is None or today_amt is None or ma20 is None or prev_ma20 is None:
+        return _PullbackEvaluation(False)
+    if close_val < ma20 or ma20 < ma20_min_slope_ratio * prev_ma20:
+        return _PullbackEvaluation(False)
+
+    t_idx = len(days) - 1
+    if t_idx < 2 or pullback_max_days < 1 or surge_lookback_days < 1:
+        return _PullbackEvaluation(False)
+
+    # 1. Locate stage peak in [T - pullback_max_days, T - 1]
+    peak_start = max(1, t_idx - pullback_max_days)
+    peak_idx: int | None = None
+    peak_close: float | None = None
+    for idx in range(peak_start, t_idx):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            continue
+        c = _finite_pos(bar.close)
+        if c is not None and (peak_close is None or c >= peak_close):
+            peak_close = c
+            peak_idx = idx
+    if peak_idx is None or peak_close is None or close_val >= peak_close:
+        return _PullbackEvaluation(False)
+
+    pullback_days = t_idx - peak_idx
+
+    # 2. Locate surge base in [peak_idx - surge_lookback_days, peak_idx - 1]
+    base_start = max(0, peak_idx - surge_lookback_days)
+    base_idx: int | None = None
+    base_close: float | None = None
+    for idx in range(base_start, peak_idx):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            continue
+        c = _finite_pos(bar.close)
+        if c is not None and (base_close is None or c <= base_close):
+            base_close = c
+            base_idx = idx
+    if base_idx is None or base_close is None or peak_close <= base_close:
+        return _PullbackEvaluation(False)
+
+    surge_return = peak_close / base_close - 1.0
+    retracement = (peak_close - close_val) / (peak_close - base_close)
+    if surge_return < surge_min_return or retracement > pullback_max_retracement:
+        return _PullbackEvaluation(
+            False,
+            surge_return=surge_return,
+            pullback_days=pullback_days,
+            retracement=retracement,
+        )
+
+    # 3. Pre-surge 20-day baseline average amount before base_idx
+    pre_start = max(0, base_idx - 20)
+    pre_amts = [
+        amt
+        for idx in range(pre_start, base_idx)
+        for bar in (by_day.get(days[idx]),)
+        if bar is not None and not bar.is_suspended
+        for amt in (_finite_pos(bar.amount),)
+        if amt is not None
+    ]
+    if len(pre_amts) < 10:
+        return _PullbackEvaluation(
+            False,
+            surge_return=surge_return,
+            pullback_days=pullback_days,
+            retracement=retracement,
+        )
+    pre_surge_avg_20d = sum(pre_amts) / len(pre_amts)
+
+    # 4. Surge phase (t_base, t_peak]: volume expansion & rising-day average amount
+    surge_amts: list[float] = []
+    surge_up_amts: list[float] = []
+    for idx in range(base_idx + 1, peak_idx + 1):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            return _PullbackEvaluation(
+                False,
+                surge_return=surge_return,
+                pullback_days=pullback_days,
+                retracement=retracement,
+            )
+        amt = _finite_pos(bar.amount)
+        if amt is None:
+            return _PullbackEvaluation(
+                False,
+                surge_return=surge_return,
+                pullback_days=pullback_days,
+                retracement=retracement,
+            )
+        surge_amts.append(amt)
+        pct = bar.pct_change
+        is_up = False
+        if pct is not None and math.isfinite(pct):
+            is_up = pct > 0
+        else:
+            prev_bar = by_day.get(days[idx - 1])
+            curr_c = _finite_pos(bar.close)
+            prev_c = _finite_pos(prev_bar.close) if prev_bar is not None else None
+            is_up = curr_c is not None and prev_c is not None and curr_c > prev_c
+        if is_up:
+            surge_up_amts.append(amt)
+
+    if not surge_amts or not surge_up_amts:
+        return _PullbackEvaluation(
+            False,
+            surge_return=surge_return,
+            pullback_days=pullback_days,
+            retracement=retracement,
+        )
+    surge_avg_amt = sum(surge_amts) / len(surge_amts)
+    surge_up_avg_amt = sum(surge_up_amts) / len(surge_up_amts)
+    if (
+        surge_avg_amt < surge_avg_vol_ratio * pre_surge_avg_20d
+        or max(surge_up_amts) < surge_peak_vol_ratio * pre_surge_avg_20d
+    ):
+        return _PullbackEvaluation(
+            False,
+            surge_return=surge_return,
+            pullback_days=pullback_days,
+            retracement=retracement,
+        )
+
+    # 5. Pullback phase (t_peak, T]: volume contraction & no high-volume dump day
+    pullback_amts: list[float] = []
+    for idx in range(peak_idx + 1, t_idx + 1):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            return _PullbackEvaluation(
+                False,
+                surge_return=surge_return,
+                pullback_days=pullback_days,
+                retracement=retracement,
+            )
+        amt = _finite_pos(bar.amount)
+        if amt is None:
+            return _PullbackEvaluation(
+                False,
+                surge_return=surge_return,
+                pullback_days=pullback_days,
+                retracement=retracement,
+            )
+        pct = bar.pct_change
+        if (
+            pct is not None
+            and math.isfinite(pct)
+            and pct <= climax_drop_pct
+            and amt >= surge_peak_vol_ratio * pre_surge_avg_20d
+        ):
+            return _PullbackEvaluation(
+                False,
+                surge_return=surge_return,
+                pullback_days=pullback_days,
+                retracement=retracement,
+            )
+        pullback_amts.append(amt)
+
+    pullback_avg_amt = sum(pullback_amts) / len(pullback_amts)
+    pullback_vol_ratio = pullback_avg_amt / surge_up_avg_amt
+    today_vol_ratio = today_amt / surge_up_avg_amt
+    passed = (
+        pullback_vol_ratio <= pullback_max_vol_ratio
+        and today_vol_ratio <= pullback_today_max_vol_ratio
+    )
+    return _PullbackEvaluation(
+        passed=passed,
+        surge_return=surge_return,
+        pullback_days=pullback_days,
+        retracement=retracement,
+        pullback_vol_ratio=pullback_vol_ratio,
+    )
+
+
 def screen_strong_stocks(
     stock_bars_by_code: Mapping[str, Sequence[StockDailyBar]],
     trading_days: Sequence[date],
@@ -164,6 +398,14 @@ def screen_strong_stocks(
     amount_window_days: int = 10,
     climax_vol_ratio: float = 2.0,
     climax_drop_pct: float = -0.05,
+    surge_lookback_days: int = 5,
+    surge_min_return: float = 0.08,
+    surge_avg_vol_ratio: float = 1.30,
+    surge_peak_vol_ratio: float = 1.50,
+    pullback_max_days: int = 5,
+    pullback_max_vol_ratio: float = 0.75,
+    pullback_today_max_vol_ratio: float = 0.80,
+    pullback_max_retracement: float = 0.50,
 ) -> tuple[dict[str, StockScreenResult], dict[str, Any]]:
     """Run Layer-1 intra-sector strong stock screening across the tradable universe."""
     calendar = list(trading_days)
@@ -303,6 +545,7 @@ def screen_strong_stocks(
         ma20 = _stock_ma(by_day, days, 20, end_offset=0)
         prev_ma20 = _stock_ma(by_day, days, 20, end_offset=1)
         close_val = _finite_pos(today.close)
+        today_amt = _finite_pos(today.amount)
         trend_passed = (
             close_val is not None
             and ma10 is not None
@@ -313,6 +556,34 @@ def screen_strong_stocks(
             and ma20 > prev_ma20
             and ma10 > prev_ma10
         )
+        pb_eval = _evaluate_surge_pullback(
+            by_day,
+            days,
+            close_val=close_val,
+            today_amt=today_amt,
+            ma20=ma20,
+            prev_ma20=prev_ma20,
+            surge_lookback_days=surge_lookback_days,
+            surge_min_return=surge_min_return,
+            surge_avg_vol_ratio=surge_avg_vol_ratio,
+            surge_peak_vol_ratio=surge_peak_vol_ratio,
+            pullback_max_days=pullback_max_days,
+            pullback_max_vol_ratio=pullback_max_vol_ratio,
+            pullback_today_max_vol_ratio=pullback_today_max_vol_ratio,
+            pullback_max_retracement=pullback_max_retracement,
+            climax_drop_pct=climax_drop_pct,
+        )
+        pullback_passed = pb_eval.passed
+        structure_passed = trend_passed or pullback_passed
+        if trend_passed and pullback_passed:
+            pattern_type = "uptrend_pullback"
+        elif trend_passed:
+            pattern_type = "uptrend"
+        elif pullback_passed:
+            pattern_type = "surge_pullback"
+        else:
+            pattern_type = "none"
+        pattern_label = PATTERN_LABELS[pattern_type]
 
         # Volume-price supply/demand health over trailing amount_window_days
         win_days = days[-amount_window_days:] if len(days) >= amount_window_days else []
@@ -351,7 +622,6 @@ def screen_strong_stocks(
         ]
         prior5_avg = sum(prior5_amts) / len(prior5_amts) if len(prior5_amts) == 5 else None
         open_val = _finite_pos(today.open)
-        today_amt = _finite_pos(today.amount)
         high_volume_bearish = bool(
             prior5_avg is not None
             and today_amt is not None
@@ -369,8 +639,8 @@ def screen_strong_stocks(
             rejects.append("个股RS缺失")
         elif stock_rs < rs_min_percentile:
             rejects.append(f"个股RS({stock_rs:.1f})<{rs_min_percentile:.0f}")
-        if not trend_passed:
-            rejects.append("未满足上涨趋势(close>MA20且MA20/MA10向上)")
+        if not structure_passed:
+            rejects.append("未满足上涨趋势或先放量上涨后缩量回踩形态")
         if not supply_demand_ok:
             rejects.append("近10日上涨日均成交额未大于下跌日均成交额")
         if high_volume_bearish:
@@ -395,6 +665,14 @@ def screen_strong_stocks(
             ma20=ma20,
             prev_ma20=prev_ma20,
             trend_passed=trend_passed,
+            pullback_passed=pullback_passed,
+            structure_passed=structure_passed,
+            pattern_type=pattern_type,
+            pattern_label=pattern_label,
+            surge_return=pb_eval.surge_return if pullback_passed else None,
+            pullback_days=pb_eval.pullback_days if pullback_passed else None,
+            pullback_retracement=pb_eval.retracement if pullback_passed else None,
+            pullback_vol_ratio=pb_eval.pullback_vol_ratio if pullback_passed else None,
             up_day_avg_amount=up_avg,
             down_day_avg_amount=down_avg,
             up_down_amount_ratio=up_down_ratio,
@@ -408,6 +686,15 @@ def screen_strong_stocks(
         "liquidity_cutoff_20d_amount": liquidity_cutoff,
         "excluded_counts": excluded_counts,
         "layer1_passed_count": sum(1 for r in results.values() if r.passed),
+        "pattern_counts": {
+            "uptrend": sum(1 for r in results.values() if r.passed and r.pattern_type == "uptrend"),
+            "surge_pullback": sum(
+                1 for r in results.values() if r.passed and r.pattern_type == "surge_pullback"
+            ),
+            "uptrend_pullback": sum(
+                1 for r in results.values() if r.passed and r.pattern_type == "uptrend_pullback"
+            ),
+        },
     }
     return results, diagnostics
 
@@ -640,6 +927,14 @@ def build_dual_sector_selection(
             amount_window_days=cfg.stock_amount_window_days,
             climax_vol_ratio=cfg.stock_climax_vol_ratio,
             climax_drop_pct=cfg.stock_climax_drop_pct,
+            surge_lookback_days=cfg.stock_surge_lookback_days,
+            surge_min_return=cfg.stock_surge_min_return,
+            surge_avg_vol_ratio=cfg.stock_surge_avg_vol_ratio,
+            surge_peak_vol_ratio=cfg.stock_surge_peak_vol_ratio,
+            pullback_max_days=cfg.stock_pullback_max_days,
+            pullback_max_vol_ratio=cfg.stock_pullback_max_vol_ratio,
+            pullback_today_max_vol_ratio=cfg.stock_pullback_today_max_vol_ratio,
+            pullback_max_retracement=cfg.stock_pullback_max_retracement,
         )
 
     # Assemble ranked Layer-1 candidate observation pool from Quadrant I (dual_resonance)
@@ -695,6 +990,20 @@ def build_dual_sector_selection(
             "stock_rs": round(scr.stock_rs, 2) if scr.stock_rs is not None else None,
             "ma10": round(scr.ma10, 4) if scr.ma10 is not None else None,
             "ma20": round(scr.ma20, 4) if scr.ma20 is not None else None,
+            "pattern_type": scr.pattern_type,
+            "pattern_label": scr.pattern_label,
+            "surge_return": round(scr.surge_return, 4) if scr.surge_return is not None else None,
+            "pullback_days": scr.pullback_days,
+            "pullback_retracement": (
+                round(scr.pullback_retracement, 4)
+                if scr.pullback_retracement is not None
+                else None
+            ),
+            "pullback_vol_ratio": (
+                round(scr.pullback_vol_ratio, 3)
+                if scr.pullback_vol_ratio is not None
+                else None
+            ),
             "up_down_amount_ratio": (
                 round(scr.up_down_amount_ratio, 3)
                 if scr.up_down_amount_ratio is not None
