@@ -56,6 +56,18 @@ class Config:
     stock_pullback_today_max_vol_ratio: float = float(os.getenv('STOCK_PULLBACK_TODAY_MAX_VOL_RATIO', '0.80'))
     stock_pullback_max_retracement: float = float(os.getenv('STOCK_PULLBACK_MAX_RETRACEMENT', '0.50'))
     stock_max_candidates: int = int(os.getenv('STOCK_MAX_CANDIDATES', '50'))
+    # Data health check thresholds (sector-data-validation.md)
+    validation_min_member_sector_rate: float = float(os.getenv('VALIDATION_MIN_MEMBER_SECTOR_RATE', '0.98'))
+    validation_min_stock_sync_rate: float = float(os.getenv('VALIDATION_MIN_STOCK_SYNC_RATE', '0.98'))
+    validation_min_breadth_valid_rate: float = float(os.getenv('VALIDATION_MIN_BREADTH_VALID_RATE', '0.95'))
+    validation_max_catalog_drop_ratio: float = float(os.getenv('VALIDATION_MAX_CATALOG_DROP_RATIO', '0.05'))
+    validation_min_gn_catalog: int = int(os.getenv('VALIDATION_MIN_GN_CATALOG', '200'))
+    validation_min_hy_catalog: int = int(os.getenv('VALIDATION_MIN_HY_CATALOG', '100'))
+    validation_min_index_member_corr: float = float(os.getenv('VALIDATION_MIN_INDEX_MEMBER_CORR', '0.80'))
+    validation_max_divergent_sector_ratio: float = float(os.getenv('VALIDATION_MAX_DIVERGENT_SECTOR_RATIO', '0.15'))
+    validation_max_spread_close: float = float(os.getenv('VALIDATION_MAX_SPREAD_CLOSE', '0.03'))
+    validation_max_spread_intraday: float = float(os.getenv('VALIDATION_MAX_SPREAD_INTRADAY', '0.04'))
+    validation_min_live_quote_coverage: float = float(os.getenv('VALIDATION_MIN_LIVE_QUOTE_COVERAGE', '0.90'))
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -106,4 +118,19 @@ class Config:
             "stock_pullback_max_retracement": self.stock_pullback_max_retracement,
             "stock_max_candidates": self.stock_max_candidates,
             "defaults_status": "research_unverified_defaults",
+        }
+
+    def validation_parameters(self) -> dict:
+        return {
+            "validation_min_member_sector_rate": self.validation_min_member_sector_rate,
+            "validation_min_stock_sync_rate": self.validation_min_stock_sync_rate,
+            "validation_min_breadth_valid_rate": self.validation_min_breadth_valid_rate,
+            "validation_max_catalog_drop_ratio": self.validation_max_catalog_drop_ratio,
+            "validation_min_gn_catalog": self.validation_min_gn_catalog,
+            "validation_min_hy_catalog": self.validation_min_hy_catalog,
+            "validation_min_index_member_corr": self.validation_min_index_member_corr,
+            "validation_max_divergent_sector_ratio": self.validation_max_divergent_sector_ratio,
+            "validation_max_spread_close": self.validation_max_spread_close,
+            "validation_max_spread_intraday": self.validation_max_spread_intraday,
+            "validation_min_live_quote_coverage": self.validation_min_live_quote_coverage,
         }

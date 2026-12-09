@@ -15,6 +15,11 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..config import Config
 from .calendar import SHANGHAI, trading_dates
+from .data_validation import (
+    build_run_validation_report,
+    validate_catalog_drift,
+    validate_members_sync_result,
+)
 
 
 CACHE_TTL = timedelta(minutes=5)
@@ -471,6 +476,7 @@ def _default_members_sync(
     raw_snapshot_dir: Path,
     now: datetime,
     source: str = "tdx",
+    config: Config | None = None,
 ) -> dict[str, Any]:
     from ..storage.repository import SectorRepository
     from .members_sync import sync_members_and_stocks
@@ -486,6 +492,7 @@ def _default_members_sync(
             bars=bars,
             now=now,
             raw_snapshot_dir=raw_snapshot_dir,
+            config=config,
         )
     finally:
         repo.close()
@@ -521,6 +528,7 @@ def run(
     benchmark_sync_fn: Callable | None = None,
     members_sync_fn: Callable | None = None,
     intraday_fetcher: Callable | None = None,
+    enforce_catalog_floor: bool | None = None,
 ) -> dict:
     now = _shanghai(now)
     cfg = config or Config()
@@ -561,6 +569,22 @@ def run(
     effective_db_path = db_path
     benchmark_sync_info: dict[str, Any] | None = None
     members_sync_info: dict[str, Any] | None = None
+    members_sync_validation: dict[str, Any] | None = None
+    validation_path: Path | None = None
+    data_validation: dict[str, Any] | None = None
+    is_default_probe = probe_fn is None
+    effective_enforce_floor = (
+        is_default_probe if enforce_catalog_floor is None else enforce_catalog_floor
+    )
+
+    prev_close_raw_dir: Path | None = None
+    prev_close_hotspots = _read_valid_close_hotspots(resolved_close_hotspots)
+    if prev_close_hotspots is not None:
+        prev_raw_str = (prev_close_hotspots.get("input_batch") or {}).get("raw_dir")
+        if prev_raw_str:
+            candidate_dir = Path(prev_raw_str)
+            if candidate_dir.is_dir() and candidate_dir.resolve() != (probe_dir / "raw").resolve():
+                prev_close_raw_dir = candidate_dir
 
     try:
         if auto_sync_close and decision.report_status == "close" and decision.target_date is not None:
@@ -598,15 +622,48 @@ def run(
                     "pit_status": "pit_exact",
                 }
             else:
-                run_members_sync = members_sync_fn or _default_members_sync
-                sync_res = run_members_sync(
-                    effective_db_path,
-                    trade_date=decision.target_date,
-                    trading_days=calendar_values,
-                    bars=members_bars,
-                    raw_snapshot_dir=resolved_members_dir,
-                    now=now,
-                )
+                if members_sync_fn is not None:
+                    sync_res = members_sync_fn(
+                        effective_db_path,
+                        trade_date=decision.target_date,
+                        trading_days=calendar_values,
+                        bars=members_bars,
+                        raw_snapshot_dir=resolved_members_dir,
+                        now=now,
+                    )
+                else:
+                    sync_res = _default_members_sync(
+                        effective_db_path,
+                        trade_date=decision.target_date,
+                        trading_days=calendar_values,
+                        bars=members_bars,
+                        raw_snapshot_dir=resolved_members_dir,
+                        now=now,
+                        config=cfg,
+                    )
+                if isinstance(sync_res.get("validation"), dict):
+                    members_sync_validation = sync_res["validation"]
+                elif sync_res.get("types"):
+                    members_sync_validation = validate_members_sync_result(sync_res, config=cfg)
+                if (
+                    members_sync_validation is not None
+                    and members_sync_validation.get("status") == "block"
+                ):
+                    data_validation = build_run_validation_report(
+                        [members_sync_validation],
+                        target_date=decision.target_date,
+                        report_status=decision.report_status,
+                        checked_at=now,
+                    )
+                    validation_path = probe_dir / "validation.json"
+                    _atomic_write(
+                        validation_path,
+                        json.dumps(data_validation, ensure_ascii=False, indent=2).encode("utf-8"),
+                    )
+                    raise ValueError(
+                        "members-sync 数据体检阻断："
+                        + "；".join(members_sync_validation.get("errors") or [])
+                    )
                 if (
                     sync_res.get("stocks_succeeded", 0) == 0
                     or sync_res.get("breadth_rows_written", 0) == 0
@@ -657,6 +714,42 @@ def run(
             benchmark_code=benchmark_code,
             benchmark_market=benchmark_market,
         )
+
+        finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
+        validation_checks: list[dict[str, Any]] = [
+            validate_catalog_drift(
+                probe_dir / "raw",
+                prev_close_raw_dir,
+                config=cfg,
+                enforce_min_floor=effective_enforce_floor,
+            )
+        ]
+        if members_sync_validation is not None:
+            validation_checks.append(members_sync_validation)
+        if selection is not None:
+            sel_checks = selection.get("validation_checks") or {}
+            for key in ("index_constituent_consistency", "date_alignment"):
+                if isinstance(sel_checks.get(key), dict):
+                    validation_checks.append(sel_checks[key])
+
+        data_validation = build_run_validation_report(
+            validation_checks,
+            target_date=decision.target_date,
+            report_status=decision.report_status,
+            checked_at=finished_at,
+        )
+        validation_path = probe_dir / "validation.json"
+        _atomic_write(
+            validation_path,
+            json.dumps(data_validation, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        if data_validation["status"] == "block":
+            raise ValueError(
+                "数据体检阻断发布：" + "；".join(data_validation["errors"])
+            )
+        if selection is not None:
+            selection["data_validation"] = data_validation
+
         if hotspots is None and selection is None:
             html = _render(
                 probe_dir / "raw",
@@ -684,7 +777,6 @@ def run(
                 hotspots,
                 selection,
             )
-        finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
         html_bytes = html.encode("utf-8")
         metadata: dict[str, Any] = {
             "schema_version": 1,
@@ -694,6 +786,8 @@ def run(
             "finished_at": finished_at.isoformat(),
             "data_dir": str(probe_dir),
             "report_sha256": hashlib.sha256(html_bytes).hexdigest(),
+            "validation_status": data_validation["status"],
+            "validation_path": str(validation_path),
             "coverage": {
                 name: {
                     "valid": summary["types"][name]["successful"],
@@ -732,6 +826,8 @@ def run(
             "output": str(output),
             "metadata": str(metadata_path),
             "report_status": decision.report_status,
+            "validation_path": str(validation_path),
+            "data_validation": data_validation["summary"],
         }
         if benchmark_sync_info is not None:
             result["benchmark_sync"] = benchmark_sync_info
@@ -750,11 +846,16 @@ def run(
             if old_valid and _valid_any_cached_report(output, metadata_path)
             else "当前没有可用的旧报告"
         )
-        return {
+        failed_out: dict[str, Any] = {
             "action": "failed",
             "message": f"刷新失败，{preservation}：{type(exc).__name__}: {exc}",
             "output": str(output),
         }
+        if validation_path is not None and validation_path.is_file():
+            failed_out["validation_path"] = str(validation_path)
+        if data_validation is not None:
+            failed_out["data_validation"] = data_validation["summary"]
+        return failed_out
 
 
 def main(argv: list[str] | None = None) -> None:

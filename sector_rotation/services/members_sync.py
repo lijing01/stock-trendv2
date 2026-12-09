@@ -8,8 +8,10 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .breadth import StockDailyBar, compute_sector_breadth, enrich_stock_bar
+from ..config import Config
+from .breadth import SectorBreadth, StockDailyBar, compute_sector_breadth, enrich_stock_bar
 from .calendar import SHANGHAI, is_final_date
+from .data_validation import validate_members_sync_result
 
 
 SECTOR_TYPE_TO_BOARD = {"concept": "GN", "industry": "HY"}
@@ -187,6 +189,8 @@ def sync_members_and_stocks(
     allow_intraday_probe: bool = False,
     catalog_count: int = 2000,
     max_sectors: int | None = None,
+    config: Config | None = None,
+    skip_validation: bool = False,
 ) -> dict[str, Any]:
     """Capture daily PIT sector members (GN/HY), constituent stock bars, and sector breadth.
 
@@ -222,7 +226,9 @@ def sync_members_and_stocks(
         "failures": [],
     }
 
+    cfg = config or Config()
     members_by_type_sector: dict[str, dict[str, list[str]]] = {}
+    pending_member_rows_by_type: dict[str, list[dict[str, Any]]] = {}
     unique_stocks: dict[str, tuple[str | None, int]] = {}
 
     try:
@@ -282,14 +288,16 @@ def sync_members_and_stocks(
                     encoding="utf-8",
                 )
 
-            written_members = repo.upsert_sector_members_snapshot(member_rows_to_store)
+            pending_member_rows_by_type[sector_type] = member_rows_to_store
             members_by_type_sector[sector_type] = sector_members_map
+            sectors_non_empty = sum(1 for codes in sector_members_map.values() if codes)
             summary["types"][sector_type] = {
                 "board_label": board_label,
                 "catalog_count": len(selected_catalog),
                 "sectors_succeeded": len(sector_members_map),
+                "sectors_non_empty": sectors_non_empty,
                 "sectors_failed": len(sector_failures),
-                "member_rows_written": written_members,
+                "member_rows_written": 0,
             }
             summary["failures"].extend(sector_failures)
 
@@ -350,10 +358,9 @@ def sync_members_and_stocks(
                     "error": f"{type(exc).__name__}: {exc}",
                 })
 
-        summary["stock_bars_written"] = repo.upsert_stock_daily(stock_rows_to_store)
-
-        breadth_total = 0
         breadth_available = _shanghai(now)
+        breadth_by_type: dict[str, list[SectorBreadth]] = {}
+        pending_breadth_rows_by_type: dict[str, list[dict[str, Any]]] = {}
         for sector_type, sector_members_map in members_by_type_sector.items():
             breadth_list = compute_sector_breadth(
                 source,
@@ -364,7 +371,8 @@ def sync_members_and_stocks(
                 as_of=trade_date,
                 pit_status="pit_exact",
             )
-            breadth_rows = [
+            breadth_by_type[sector_type] = breadth_list
+            pending_breadth_rows_by_type[sector_type] = [
                 {
                     "source": item.source,
                     "sector_type": item.sector_type,
@@ -383,7 +391,27 @@ def sync_members_and_stocks(
                 }
                 for item in breadth_list
             ]
-            breadth_total += repo.upsert_sector_breadth(breadth_rows)
+
+        validation_res = validate_members_sync_result(
+            summary,
+            breadth_by_type,
+            config=cfg,
+        )
+        summary["validation"] = validation_res
+        if not skip_validation and validation_res["status"] == "block":
+            raise ValueError(
+                "members-sync 数据体检阻断，已拒绝写入 DuckDB："
+                + "；".join(validation_res["errors"])
+            )
+
+        for sector_type, rows in pending_member_rows_by_type.items():
+            summary["types"][sector_type]["member_rows_written"] = (
+                repo.upsert_sector_members_snapshot(rows)
+            )
+        summary["stock_bars_written"] = repo.upsert_stock_daily(stock_rows_to_store)
+        breadth_total = 0
+        for rows in pending_breadth_rows_by_type.values():
+            breadth_total += repo.upsert_sector_breadth(rows)
         summary["breadth_rows_written"] = breadth_total
     finally:
         if owns_client and hasattr(active_client, "close"):
