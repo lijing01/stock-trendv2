@@ -628,3 +628,219 @@ def test_rotation_report_and_runner_embed_selection_and_isolate_intraday(tmp_pat
         out_html, meta_json, report_status="intraday", target_date=intraday_day
     ) is not None
 
+
+def _custom_stock_bars(
+    code: str,
+    name: str,
+    days: list[date],
+    closes: list[float],
+    amounts: list[float],
+) -> list[StockDailyBar]:
+    bars: list[StockDailyBar] = []
+    for idx, day in enumerate(days):
+        close = closes[idx]
+        pre = closes[idx - 1] if idx > 0 else close
+        pct = close / pre - 1.0 if idx > 0 and pre > 0 else 0.0
+        open_p = pre * (1.0 + 0.3 * pct) if pct >= 0 else pre * (1.0 - 0.1 * pct)
+        high = max(open_p, close) * 1.01
+        low = min(open_p, close) * 0.99
+        amt = amounts[idx]
+        vol = amt / close if close > 0 else 0.0
+        bars.append(
+            StockDailyBar(
+                stock_code=code,
+                trade_date=day,
+                open=open_p,
+                high=high,
+                low=low,
+                close=close,
+                pre_close=pre,
+                volume=vol,
+                amount=amt,
+                pct_change=pct,
+                stock_name=name,
+                list_date=days[0],
+            )
+        )
+    return bars
+
+
+def test_layer1_surge_pullback_pattern_accepts_and_rejects_edge_cases():
+    days = _days(70)
+    as_of = days[-1]
+
+    # Build 15 weak/flat baseline peers so test targets reliably land in top 20% Stock RS & liquidity
+    stock_bars: dict[str, list[StockDailyBar]] = {}
+    for idx in range(1, 16):
+        code = f"000{idx:03d}"
+        stock_bars[code] = _stock_series(
+            code, f"基准股{idx}", days, slope=-0.001 * (idx % 4), base_amount=1.0e8
+        )
+
+    # Helper to create 70-day flat base -> surge -> pullback paths
+    def _make_path(
+        *,
+        base_prices: list[float],
+        surge_prices: list[float],
+        surge_amounts: list[float],
+        pullback_prices: list[float],
+        pullback_amounts: list[float],
+        base_amt: float = 2.0e8,
+    ) -> tuple[list[float], list[float]]:
+        closes = list(base_prices) + list(surge_prices) + list(pullback_prices)
+        amounts = [base_amt] * len(base_prices) + list(surge_amounts) + list(pullback_amounts)
+        assert len(closes) == len(days)
+        assert len(amounts) == len(days)
+        return closes, amounts
+
+    # Case 1: Pure surge_pullback where MA10 dips slightly (Close_T < Close_{T-10}),
+    # yet price holds MA20 with rising/flat MA20, +14% volume surge, 2d low-volume pullback (retracement ~28%)
+    # Put a mild spike at T-10 (idx 59) of 11.4 so MA10 turns slightly down when T=11.0,
+    # while MA20 stays flat/rising and close >= MA20.
+    base_c1 = [10.0] * 59 + [11.4, 10.0, 10.0, 10.0, 10.0, 10.0]  # 65 bars (idx 0..64)
+    c1, a1 = _make_path(
+        base_prices=base_c1,
+        surge_prices=[10.5, 11.0, 11.5],           # +15% surge over 3 days (idx 65..67)
+        surge_amounts=[3.2e8, 3.6e8, 4.0e8],       # avg 3.6e8 (1.8x), max 4.0e8 (2.0x)
+        pullback_prices=[11.2, 11.1],              # 2d pullback, retracement=(11.5-11.1)/1.5=26.7%
+        pullback_amounts=[1.6e8, 1.4e8],           # avg 1.5e8 / 3.6e8 = 0.417x <= 0.75x
+    )
+    stock_bars["601001"] = _custom_stock_bars("601001", "放量首波缩量回踩", days, c1, a1)
+
+    # Case 2: Uptrend + pullback (both MA10 & MA20 rising AND low-volume pullback)
+    base_c2 = [9.5 + 0.01 * i for i in range(65)]
+    p_base2 = base_c2[-1]
+    c2, a2 = _make_path(
+        base_prices=base_c2,
+        surge_prices=[p_base2 * 1.04, p_base2 * 1.09, p_base2 * 1.15],
+        surge_amounts=[3.2e8, 3.8e8, 4.2e8],
+        pullback_prices=[p_base2 * 1.13, p_base2 * 1.12],
+        pullback_amounts=[1.8e8, 1.6e8],
+    )
+    stock_bars["601002"] = _custom_stock_bars("601002", "主升浅幅缩量回踩", days, c2, a2)
+
+    # Case 3: Pullback fails volume contraction (high volume during pullback -> rejected)
+    c3, a3 = _make_path(
+        base_prices=base_c1,
+        surge_prices=[10.5, 11.0, 11.5],
+        surge_amounts=[3.2e8, 3.6e8, 4.0e8],
+        pullback_prices=[11.2, 11.1],
+        pullback_amounts=[3.4e8, 3.3e8],           # 0.93x > 0.75x -> reject
+    )
+    stock_bars["601003"] = _custom_stock_bars("601003", "回踩不缩量", days, c3, a3)
+
+    # Case 4: Deep retracement > 50% (A-shape breakdown -> rejected)
+    c4, a4 = _make_path(
+        base_prices=base_c1,
+        surge_prices=[10.5, 11.0, 11.5],
+        surge_amounts=[3.2e8, 3.6e8, 4.0e8],
+        pullback_prices=[10.9, 10.6],              # retracement=(11.5-10.6)/1.5=60% > 50% -> reject
+        pullback_amounts=[1.6e8, 1.4e8],
+    )
+    stock_bars["601004"] = _custom_stock_bars("601004", "回撤破半分位", days, c4, a4)
+
+    # Case 5: High-volume dump bar (-6% on >=1.5x pre-surge amount) inside pullback -> rejected
+    c5, a5 = _make_path(
+        base_prices=base_c1,
+        surge_prices=[10.6, 11.2, 12.0],
+        surge_amounts=[3.2e8, 3.8e8, 4.4e8],
+        pullback_prices=[11.25, 11.30],            # day1 drop=-6.25% on 3.4e8 (>=1.5*2e8) -> reject
+        pullback_amounts=[3.4e8, 1.1e8],
+    )
+    stock_bars["601005"] = _custom_stock_bars("601005", "回踩放量大阴", days, c5, a5)
+
+    # Case 6: Dead-cat bounce inside downtrend (MA20 falling and close < MA20 -> rejected)
+    base_c6 = [20.0 - 0.14 * i for i in range(65)]  # down from 20 -> 11.04, MA20 declining
+    p_base6 = base_c6[-1]
+    c6, a6 = _make_path(
+        base_prices=base_c6,
+        surge_prices=[p_base6 * 1.04, p_base6 * 1.08, p_base6 * 1.12],
+        surge_amounts=[3.2e8, 3.8e8, 4.2e8],
+        pullback_prices=[p_base6 * 1.10, p_base6 * 1.09],
+        pullback_amounts=[1.5e8, 1.4e8],
+    )
+    stock_bars["601006"] = _custom_stock_bars("601006", "下跌通道反抽", days, c6, a6)
+
+    screens, diag = screen_strong_stocks(stock_bars, days, as_of=as_of, rs_min_percentile=65.0)
+
+    # Case 1: trend_passed is False (MA10 dipped), but pullback_passed is True -> passes as surge_pullback!
+    s1 = screens["601001"]
+    assert s1.trend_passed is False
+    assert s1.pullback_passed is True
+    assert s1.structure_passed is True
+    assert s1.passed is True
+    assert s1.pattern_type == "surge_pullback"
+    assert s1.pattern_label == "缩量回踩"
+    assert s1.pullback_days == 2
+    assert s1.surge_return is not None and s1.surge_return >= 0.14
+    assert s1.pullback_retracement is not None and s1.pullback_retracement < 0.35
+    assert s1.pullback_vol_ratio is not None and s1.pullback_vol_ratio < 0.50
+
+    # Case 2: both trend and pullback pass -> uptrend_pullback
+    s2 = screens["601002"]
+    assert s2.trend_passed is True
+    assert s2.pullback_passed is True
+    assert s2.passed is True
+    assert s2.pattern_type == "uptrend_pullback"
+    assert s2.pattern_label == "趋势+回踩"
+
+    # Cases 3, 4, 5, 6 must all be rejected by pullback rules
+    assert screens["601003"].pullback_passed is False and screens["601003"].passed is False
+    assert screens["601004"].pullback_passed is False and screens["601004"].passed is False
+    assert screens["601005"].pullback_passed is False and screens["601005"].passed is False
+    assert screens["601006"].pullback_passed is False and screens["601006"].passed is False
+    assert diag["pattern_counts"]["surge_pullback"] >= 1
+    assert diag["pattern_counts"]["uptrend_pullback"] >= 1
+
+    # Verify HTML report renders pattern badge and pullback metrics cleanly
+    html = render_report(
+        days[-5:],
+        {"GN": {d: [] for d in days[-5:]}, "HY": {d: [] for d in days[-5:]}},
+        {"GN": {d: (1, 1) for d in days[-5:]}, "HY": {d: (1, 1) for d in days[-5:]}},
+        generated_at=datetime(as_of.year, as_of.month, as_of.day, 16, 30, tzinfo=TZ),
+        source_note="test",
+        report_status="close",
+        selection={
+            "schema_version": 1,
+            "trade_date": as_of.isoformat(),
+            "report_status": "close",
+            "pit_status": "pit_exact",
+            "research_status": "研究观察",
+            "research_note": "test",
+            "models": {"concept_model": "concept_heat_v1", "industry_model": "industry_strength_v1"},
+            "resonance_summary": {"quadrant_counts": {"dual_resonance": 1}},
+            "summary": {"dedup_cluster_count": 1, "industry_leader_count": 1, "candidate_stock_count": 1},
+            "concept_clusters": [],
+            "industry_leaders": [],
+            "weight_distorted_sectors": [],
+            "candidate_stocks": [{
+                "rank": 1,
+                "stock_code": "601001",
+                "stock_name": "放量首波缩量回踩",
+                "composite_score": 88.0,
+                "concept_score": 90.0,
+                "industry_score": 85.0,
+                "cluster_name": "AI算力",
+                "linked_concept_names": [],
+                "industry_name": "通信设备",
+                "industry_rank": 1,
+                "concept_stage": "发酵",
+                "industry_stage": "启动",
+                "lifecycle_window_label": "理想共振窗口",
+                "stock_rs": 91.0,
+                "r5": 0.06,
+                "r10": 0.11,
+                "pct_change": -0.009,
+                "up_down_amount_ratio": 2.4,
+                "pattern_type": "surge_pullback",
+                "pattern_label": "缩量回踩",
+                "pullback_days": 2,
+                "pullback_retracement": 0.27,
+                "pullback_vol_ratio": 0.42,
+            }],
+        },
+    )
+    assert "缩量回踩" in html
+    assert "回踩2日 撤27% 缩0.42x" in html
+    assert "观察池形态分布" in html
+

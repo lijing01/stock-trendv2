@@ -24,7 +24,7 @@ easy_tdx 日终采集 (板块日线 + 每日成分股快照 + 全市场个股日
    └─ 四象限共振划分 ──► 优先取「右上角：概念已发酵 + 行业开始共振，且市场未全面高潮」
    │
    ▼
-板块内部强势股筛选 (全A可交易池个股RS前20% + 上涨趋势 + 量价供需健康 + 剔除ST/停牌/低流动性)
+板块内部强势股筛选 (全A可交易池个股RS前20% + [上涨趋势 | 先放量上涨后缩量回踩] + 量价供需健康 + 剔除ST/停牌/低流动性)
    │
    ▼
 个股交易触发信号与 V0–V5 消融回测 (固定买卖与仓位管理规则，仅切换上游板块过滤条件)
@@ -120,13 +120,19 @@ easy_tdx 日终采集 (板块日线 + 每日成分股快照 + 全市场个股日
 1. **板块内部强势股初筛（产出每日候选观察股池）**
    - **基础可交易池过滤**：剔除 ST/*ST、退市整理、停牌、上市不满 60 个交易日次新股，以及近 20 日日均成交额处于全市场后 20% 的低流动性股票。
    - **个股相对强度（Stock RS）**：`0.5 * P(个股5日收益) + 0.5 * P(个股10日收益)` 位列全市场可交易股票池 **前 20%（≥ 80 分）**。
-   - **上涨趋势与量价健康**：
-     - 趋势：`close > MA20`、`MA20 > 前日MA20` 且 `MA10 > 前日MA10`；
-     - 量价供需：近 10 日上涨日均成交额 > 下跌日均成交额（放量上涨、缩量回调），剔除高位放巨量长阴个股。
+   - **价格结构形态（二选一满足其一即通过，并输出形态标签 `pattern_type`）**：
+     - **路径 A — 延续上涨趋势（`uptrend`）**：`close > MA20`、`MA20 > 前日MA20` 且 `MA10 > 前日MA10`（主升趋势行进中）。
+     - **路径 B — 先放量上涨后缩量回踩（`surge_pullback`）**（补齐首波放量启动回踩及主升途中回踩导致 `MA10` 短暂走平/微拐的观察窗口，与第二层「缩量回踩 · 放量转强」触发器无缝衔接）：
+       1. **前序放量上涨波段**：阶段收盘峰值日 $t_{\text{peak}}$ 位于 `[T-5, T-1]`（即回踩持续 `1~5` 个交易日，且当前 `Close_T < Close(t_peak)`）；在 $t_{\text{peak}}$ 前 `1~5` 个交易日内取最低收盘日 $t_{\text{base}}$ 为起涨基准，要求波段涨幅 `Close(t_peak) / Close(t_base) - 1 >= 8%`，且进攻期 `(t_base, t_peak]` 日均成交额 `>= 1.3 * 起涨前20日均额`、最大单日上涨成交额 `>= 1.5 * 起涨前20日均额`（确认资金真实进场）。
+       2. **后续缩量回踩休整**：回踩期 `(t_peak, T]` 日均成交额 `<= 0.75 * 进攻期上涨日均成交额`，且当日成交额 `Amount_T <= 0.80 * 进攻期上涨日均成交额`；回踩期内任一交易日均未出现放量大阴线派发（`跌幅 <= -5%` 且 `成交额 >= 1.5 * 起涨前20日均额`）。
+       3. **关键支撑与回撤底线（防 A 字杀破位）**：回撤幅度 `(Close(t_peak) - Close_T) / (Close(t_peak) - Close(t_base)) <= 50%`（守住进攻波段半分位），且 `Close_T >= MA20`、`MA20 >= 0.998 * 前日MA20`（守住走平或向上的 20 日生命线，放宽 `MA10 > 前日MA10` 斜率滞后限制）。
+     - **同时满足（`uptrend_pullback`）**：主升均线多头排列中出现的浅幅缩量回踩，单列标签便于优先跟踪。
+   - **量价供需健康（两条路径共用底线）**：
+     - 近 10 日上涨日均成交额 > 下跌日均成交额（整体呈现放量上涨、缩量回调），且剔除当日高位放巨量长阴个股（`跌幅 <= -5%` 收阴且成交额 `>= 2.0 * 前5日均额`）。
 
 2. **个股交易触发信号（统一可插拔接口，供消融实验共享）**
-   - **缩量回踩 · 放量转强**（对齐原有 MA10 量价策略）：上升趋势中回踩 MA10 附近且成交量萎缩至 5 日均量 75% 以下，随后放量阳线收复 MA5；
-   - **结构突破**：近 5–10 日波动收敛、低点抬高后放量突破近端平台高点；
+   - **缩量回踩 · 放量转强**（对齐原有 MA10 量价策略，承接路径 B 观察池标的）：回踩企稳后放量阳线收复 MA5 / 突破回踩期高点；
+   - **结构突破**（承接路径 A 强势趋势标的）：近 5–10 日波动收敛、低点抬高后放量突破近端平台高点；
    - **交易执行约束**：收盘信号最早下一交易日（T+1）执行；严格处理 T+1 卖出限制、一字涨停不可买、跌停不可卖、停牌顺延、交易佣金、印花税与双边滑点。
 
 ---
@@ -146,12 +152,18 @@ easy_tdx 日终采集 (板块日线 + 每日成分股快照 + 全市场个股日
 
 1. **评估维度与市场环境分层**
    - 统一对比独立留出期内的：**胜率、单笔净收益（均值/中位数）、盈亏比、年化收益、最大回撤、交易笔数、换手率、单一热点簇最大持仓集中度**。
-   - 按宽基指数趋势与市场广度划分为 **上升市 / 震荡市 / 下跌市** 三个子环境分别统计 V0–V5 表现，定位板块过滤在何种环境下贡献正期望。
+   - 按宽基指数趋势与市场广度划分为 **上升市 / 震荡市 / 下跌市** 三个子环境分别统计 V0–V5 表现，并按 Layer-1 入池形态（`延续上涨` vs `先放量上涨后缩量回踩`）拆解收益与回撤贡献。
 2. **分级交付与上线门槛**
    - **M1（数据沉淀 — ✅ 已完成）**：完成每日收盘 `GN`/`HY` 成分股点时快照采集、个股日线同步与板块真实广度计算。
      - 实现模块：`storage/schema.sql`、`storage/repository.py`、`services/breadth.py`、`services/members_sync.py`、`cli.py`（`members-sync`）
      - 单测：`tests/test_m1_breadth_pit.py`
-   - **M2（选股看板研究版 — ✅ 已完成）**：产出每日收盘「双板块共振热点簇 + 右上角强势候选股」机读 JSON 与报告单表（盘中严格隔离，仅展示最近已确认收盘结果）。
-     - 实现模块：`config.py`、`services/dual_scoring.py`、`services/clustering.py`、`services/resonance.py`、`services/stock_selector.py`、`cli.py`（`select`）、`services/rotation_report.py`、`services/rotation_runner.py`
-     - 单测：`tests/test_m2_resonance_selection.py`（全量测试 `94 passed`）
+   - **M2（选股看板研究版 — ✅ 已完成）**：产出每日收盘与盘中实时双 Tab「双板块共振热点簇 + 右上角强势候选股」机读 JSON 与报告单表。
+     - 实现模块：`config.py`、`services/dual_scoring.py`、`services/clustering.py`、`services/resonance.py`、`services/stock_selector.py`、`services/intraday_selection.py`、`cli.py`（`select`）、`services/rotation_report.py`、`services/rotation_runner.py`
+     - 单测：`tests/test_m2_resonance_selection.py`、`tests/test_intraday_selection.py`
+   - **M2.1（Layer-1 形态扩展：上涨趋势 | 先放量上涨后缩量回踩 — ✅ 已完成）**：将 Layer-1 单一均线多头斜率门禁升级为「延续上涨趋势 OR 先放量上涨后缩量回踩」双路径结构门禁，透出形态标签与回踩缩量指标。
+     - 改造模块：
+       - `config.py`：新增可配置阈值（`stock_surge_lookback_days=5`、`stock_surge_min_return=0.08`、`stock_surge_avg_vol_ratio=1.30`、`stock_surge_peak_vol_ratio=1.50`、`stock_pullback_max_days=5`、`stock_pullback_max_vol_ratio=0.75`、`stock_pullback_today_max_vol_ratio=0.80`、`stock_pullback_max_retracement=0.50`）。
+       - `services/stock_selector.py`：`screen_strong_stocks` 新增 `_evaluate_surge_pullback` 与 `structure_passed = trend_passed or pullback_passed`，在 `StockScreenResult` 与 `candidate_stocks` JSON 中输出 `pattern_type`、`pattern_label`、`surge_return`、`pullback_days`、`pullback_retracement`、`pullback_vol_ratio`（无缝兼容盘中折算量能口径）。
+       - `services/rotation_report.py` & `README.md`：候选股表格「当日/盘中 · 量价健康」列新增形态徽章（`延续上涨` / `缩量回踩` / `趋势+回踩`）及回撤/缩量比副标题。
+       - 单测：`tests/test_m2_resonance_selection.py`、`tests/test_intraday_selection.py` 补充首波突破缩量回踩通过、放量破位回撤淘汰、深跌通道死猫跳拦截等用例。
    - **M3（消融验证晋级 — ⏳ 待实施）**：实现 Phase 4 第二层个股交易触发接口与 Phase 5 `services/ablation.py`；在具备真实点时成分股的独立留出期内，仅当 V4/V5 相比 V0 及单板块版本（V1/V2）在胜率或单笔净收益上改善、最大回撤不恶化且交易样本充足（默认 ≥ 50 笔）时，方可移除“研究观察”标签；否则维持研究观察状态并如实公布消融对比数据。
