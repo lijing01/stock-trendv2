@@ -187,3 +187,104 @@ def test_render_report_includes_hotspots_candidates_launch_and_lifecycle():
     assert "算力租赁" in html and "880002" in html
     assert "盘中已隔离" in html
     assert "abcdef123456" in html
+
+
+def test_render_report_caps_ranking_top15_and_concept_hotspots_top20():
+    target_dates = [date(2026, 12, day) for day in (1, 2, 3, 4, 7)]
+    rankings = {
+        kind: {
+            day: [
+                {"sector_id": f"{kind}{i:02d}", "sector_name": f"{kind}板块{i:02d}", "pct_change": 10.0 - i * 0.2}
+                for i in range(1, 21)
+            ]
+            for day in target_dates
+        }
+        for kind in ("GN", "HY")
+    }
+    coverage = {kind: {day: (20, 20) for day in target_dates} for kind in ("GN", "HY")}
+
+    def _make_unified_rows(prefix: str, count: int):
+        return [
+            {
+                "sector_id": f"{prefix}_{i:02d}",
+                "sector_name": f"{prefix}热点{i:02d}",
+                "roles": ["candidate"] if i <= 10 else ["lifecycle"],
+                "total_score": 95.0 - i,
+                "current_rank": float(i),
+                "persistence_count": 3,
+                "r5": 0.05,
+                "r10": 0.09,
+                "r5_excess": 0.03,
+                "r10_excess": 0.06,
+                "rs_score": 85.0,
+                "trend_score": 80.0,
+                "amount_ratio": 1.3,
+                "confirmed_stage": "发酵",
+                "raw_signal": "发酵",
+                "stage_start_date": "2026-12-04",
+                "stage_start_unknown": False,
+                "duration_trading_days": 2,
+                "is_today_unknown": False,
+                "history": [],
+            }
+            for i in range(1, count + 1)
+        ]
+
+    gn_rows = _make_unified_rows("GNHS", 30)
+    hy_rows = _make_unified_rows("HYHS", 25)
+    hotspots = {
+        "report_status": "close",
+        "trade_date": "2026-12-07",
+        "catalog_fingerprint": "1234567890ab",
+        "replay_label": "当前目录回放",
+        "research_status": "研究观察",
+        "benchmark": {"name": "CSI300"},
+        "parameters": {"candidate_min_persistence_count": 2, "candidate_min_rs_score": 70, "candidate_top_n": 20},
+        "groups": {
+            "GN": {
+                "type": "GN",
+                "label": "概念板块",
+                "trade_date": "2026-12-07",
+                "mode": "scored",
+                "quality_gate": {"passed": True, "valid_count": 269, "expected_count": 269, "min_coverage": 1.0, "coverage_threshold": 0.95, "issues": []},
+                "models": {
+                    "light_v1": {"enabled": True, "confirmed_count": 10, "displayed_count": 10, "confirmed_candidates": gn_rows[:10], "unified_rows": gn_rows},
+                    "full_v1": {"enabled": False, "confirmed_candidates": [], "unified_rows": []},
+                },
+                "stage_summary": {"发酵": 30},
+            },
+            "HY": {
+                "type": "HY",
+                "label": "行业板块",
+                "trade_date": "2026-12-07",
+                "mode": "scored",
+                "quality_gate": {"passed": True, "valid_count": 128, "expected_count": 128, "min_coverage": 1.0, "coverage_threshold": 0.95, "issues": []},
+                "models": {
+                    "light_v1": {"enabled": True, "confirmed_count": 10, "displayed_count": 10, "confirmed_candidates": hy_rows[:10], "unified_rows": hy_rows},
+                    "full_v1": {"enabled": False, "confirmed_candidates": [], "unified_rows": []},
+                },
+                "stage_summary": {"发酵": 25},
+            },
+        },
+    }
+
+    html = render_report(
+        target_dates, rankings, coverage,
+        generated_at=datetime(2026, 12, 7, 16, 30),
+        source_note="test",
+        report_status="close",
+        hotspots=hotspots,
+    )
+    # 1. Rankings show Top 15 only (15 present, 16..20 absent) while input rankings still hold 20 rows
+    assert "每日 Top 15" in html
+    assert "GN板块15" in html and "HY板块15" in html
+    assert "GN板块16" not in html and "HY板块16" not in html
+    assert len(rankings["GN"][target_dates[-1]]) == 20
+
+    # 2. Concept hotspots table capped at 20 rows (GNHS热点20 present, GNHS热点21 absent); input list untouched
+    assert "GNHS热点20" in html
+    assert "GNHS热点21" not in html
+    assert 'data-table="hs-GN-light_v1">全部 (20)</button>' in html
+    assert len(gn_rows) == 30
+    # Industry hotspots table retains its full rows
+    assert "HYHS热点25" in html
