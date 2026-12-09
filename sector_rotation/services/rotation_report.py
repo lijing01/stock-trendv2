@@ -568,6 +568,79 @@ def _render_single_selection_view(
             f'<div class="notice"><b>M1/M2 数据就绪提示</b>{escape(str(readiness_note))}</div>'
         )
 
+    validation = selection.get("data_validation")
+    validation_summary_span = ""
+    validation_detail_li = ""
+    if isinstance(validation, Mapping):
+        val_status = str(validation.get("status") or "pass")
+        val_summary = validation.get("summary") or {}
+        val_warnings = [str(w) for w in (validation.get("warnings") or [])]
+        val_checks = validation.get("checks") or {}
+        metric_parts: list[str] = []
+        cat_total = val_summary.get("catalog_total")
+        if cat_total is not None and int(cat_total) > 0:
+            metric_parts.append(f"目录{int(cat_total)}")
+        quote_cov = val_summary.get("quote_coverage")
+        stock_rate = val_summary.get("stock_sync_rate")
+        if quote_cov is not None:
+            metric_parts.append(f"成分{float(quote_cov) * 100:.1f}%")
+        elif stock_rate is not None:
+            metric_parts.append(f"个股{float(stock_rate) * 100:.1f}%")
+        corr_val = val_summary.get("pearson_corr")
+        if corr_val is not None:
+            metric_parts.append(f"指股相关{float(corr_val):.2f}")
+        metrics_suffix = f" ({' · '.join(metric_parts)})" if metric_parts else ""
+
+        if val_status == "warn":
+            validation_summary_span = (
+                f'<span><b>数据体检</b> <span class="warn-text">告警 ({len(val_warnings)})'
+                f"{escape(metrics_suffix)}</span></span>"
+            )
+            banner_txt = "；".join(val_warnings[:4])
+            if len(val_warnings) > 4:
+                banner_txt += f" 等共 {len(val_warnings)} 项"
+            warnings.append(
+                f'<div class="notice"><b>数据体检告警</b>{escape(banner_txt)}</div>'
+            )
+            val_detail_parts: list[str] = []
+            cat_per_type = ((val_checks.get("catalog_drift") or {}).get("metrics") or {}).get("per_type") or {}
+            for type_key, type_lbl in TYPE_LABELS.items():
+                info = cat_per_type.get(type_key) or {}
+                added = info.get("added") or []
+                removed = info.get("removed") or []
+                renamed = info.get("renamed") or []
+                if added:
+                    val_detail_parts.append(
+                        f"{type_lbl}新增：{'、'.join(str(x.get('sector_name', '')) for x in added[:5])}"
+                    )
+                if removed:
+                    val_detail_parts.append(
+                        f"{type_lbl}移除：{'、'.join(str(x.get('sector_name', '')) for x in removed[:5])}"
+                    )
+                if renamed:
+                    renamed_txt = "、".join(
+                        f"{x.get('old_name', '')}→{x.get('new_name', '')}"
+                        for x in renamed[:5]
+                    )
+                    val_detail_parts.append(f"{type_lbl}改名：{renamed_txt}")
+            top_div = ((val_checks.get("index_constituent_consistency") or {}).get("metrics") or {}).get("top_divergent") or []
+            if top_div:
+                div_txt = "、".join(
+                    f"{d.get('sector_name', '')}(指{float(d.get('index_pct', 0)) * 100:+.2f}%/股{float(d.get('member_mean_pct', 0)) * 100:+.2f}%)"
+                    for d in top_div[:5]
+                )
+                val_detail_parts.append(f"指股偏离Top5：{div_txt}")
+            if not val_detail_parts and val_warnings:
+                val_detail_parts.extend(val_warnings[:5])
+            if val_detail_parts:
+                validation_detail_li = (
+                    f'<li><b>数据体检明细：</b>{escape("；".join(val_detail_parts))}。</li>'
+                )
+        else:
+            validation_summary_span = (
+                f'<span><b>数据体检</b> 通过{escape(metrics_suffix)}</span>'
+            )
+
     date_label = "盘中日期" if view_mode == "intraday" else "收盘基准"
     summary_items = [
         f'<span><b>{date_label}</b> {escape(trade_date)}</span>',
@@ -579,6 +652,8 @@ def _render_single_selection_view(
         f'<span><b>强势观察池</b> {len(candidates)}</span>',
         f'<span>{escape(str(selection.get("research_status", "研究观察")))}</span>',
     ]
+    if validation_summary_span:
+        summary_items.append(validation_summary_span)
 
     top_concepts_text = (
         "；".join(
@@ -631,6 +706,8 @@ def _render_single_selection_view(
         f"<li><b>行业强度 Top5：</b>{top_industries_text}。</li>",
         f'<li><b>研究声明：</b>{escape(str(selection.get("research_note") or "研究观察，不构成投资建议。"))}</li>',
     ]
+    if validation_detail_li:
+        detail_lines.append(validation_detail_li)
 
     if not candidates:
         body_html = '<tr><td colspan="8" class="empty-note">当前无同时满足双板块共振、非规避阶段与个股量价强度的候选股。</td></tr>'

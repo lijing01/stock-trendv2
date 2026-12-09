@@ -18,6 +18,10 @@ from .breadth import (
 )
 from .calendar import SHANGHAI
 from .clustering import cluster_concepts
+from .data_validation import (
+    validate_date_alignment,
+    validate_index_constituent_consistency,
+)
 from .dual_scoring import (
     ConceptModelVersion,
     IndustryModelVersion,
@@ -1054,6 +1058,35 @@ def build_dual_sector_selection(
         else None
     )
 
+    ic_check = validate_index_constituent_consistency(
+        concept_series,
+        industry_series,
+        c_members,
+        i_members,
+        stocks_map,
+        as_of=trade_date,
+        report_status=report_status,
+        config=cfg,
+    )
+    sector_latest = max(
+        (b.trade_date for s in (*concept_series, *industry_series) for b in s.daily),
+        default=None,
+    )
+    benchmark_latest = max((b.trade_date for b in benchmark), default=None)
+    stock_latest = (
+        max((b.trade_date for bars in stocks_map.values() for b in bars), default=None)
+        if stocks_map
+        else None
+    )
+    date_check = validate_date_alignment(
+        target_date=trade_date,
+        report_status=report_status,
+        benchmark_latest_date=benchmark_latest,
+        sector_latest_date=sector_latest,
+        stock_latest_date=stock_latest,
+        intraday_meta=intraday_meta,
+    )
+
     payload_out: dict[str, Any] = {
         "schema_version": 1,
         "trade_date": trade_date.isoformat(),
@@ -1102,6 +1135,10 @@ def build_dual_sector_selection(
         "industry_leaders": industry_leaders_out,
         "weight_distorted_sectors": distorted_sectors,
         "candidate_stocks": candidate_rows,
+        "validation_checks": {
+            "index_constituent_consistency": ic_check,
+            "date_alignment": date_check,
+        },
     }
     if intraday_meta is not None:
         payload_out["intraday_meta"] = dict(intraday_meta)
@@ -1445,7 +1482,7 @@ def resolve_selection_for_report(
     )
     if not has_today_sector_bars:
         intraday_meta["fallback_reason"] = f"原始批次缺少 {as_of.isoformat()} 盘中板块日线"
-        return _readiness_only_payload(
+        readiness = _readiness_only_payload(
             trade_date=as_of,
             pit_status="intraday_sector_bars_missing",
             readiness_note=f"当前批次缺少 {as_of.isoformat()} 盘中板块行情，请切换至「昨收确认」查看 {close_day.isoformat()} 收盘选股池。",
@@ -1455,6 +1492,26 @@ def resolve_selection_for_report(
             intraday_meta=intraday_meta,
             close_baseline=preserved_close,
         )
+        sector_latest = max(
+            (
+                b.trade_date
+                for s in (*live_series_by_type["GN"], *live_series_by_type["HY"])
+                for b in s.daily
+            ),
+            default=None,
+        )
+        benchmark_latest = max((b.trade_date for b in benchmark_hist), default=None)
+        readiness["validation_checks"] = {
+            "date_alignment": validate_date_alignment(
+                target_date=as_of,
+                report_status="intraday",
+                benchmark_latest_date=benchmark_latest,
+                sector_latest_date=sector_latest,
+                stock_latest_date=None,
+                intraday_meta=intraday_meta,
+            )
+        }
+        return readiness
 
     projected_gn = project_intraday_sector_series(
         live_series_by_type["GN"],
