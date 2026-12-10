@@ -174,6 +174,88 @@ class SectorRepository:
             params,
         ).df()
 
+    def sector_catalog_map(self, source, sector_type, *, as_of_date=None):
+        """Return {sector_id: sector_name} from sector_daily (on as_of_date) or sector_info."""
+        if as_of_date is not None:
+            rows = self.db.execute(
+                '''SELECT DISTINCT sector_id, sector_name
+                   FROM sector_daily
+                   WHERE source=? AND sector_type=? AND trade_date=? AND status='final'
+                   ORDER BY sector_id''',
+                [source, sector_type, as_of_date],
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                '''SELECT sector_id, sector_name
+                   FROM sector_info
+                   WHERE source=? AND sector_type=?
+                   ORDER BY sector_id''',
+                [source, sector_type],
+            ).fetchall()
+        return {str(row[0]): str(row[1]) for row in rows if row[0] is not None and row[1] is not None}
+
+    def load_sector_series_from_db(self, source, sector_type, dates, *, as_of=None):
+        """Load confirmed sector_daily rows into (catalog_map, list[SectorSeries])."""
+        import math
+        from ..services.scoring import SectorDaily, SectorSeries
+
+        dates = sorted(set(dates))
+        if not dates:
+            return {}, []
+        df = self.scoring_history(source, sector_type, dates, as_of=as_of)
+        if df.empty:
+            return {}, []
+
+        def _opt_pos(val):
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return None
+            return num if math.isfinite(num) and num > 0 else None
+
+        def _opt_nonneg(val):
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return None
+            return num if math.isfinite(num) and num >= 0 else None
+
+        def _opt_finite(val):
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return None
+            return num if math.isfinite(num) else None
+
+        names: dict[str, str] = {}
+        by_sector: dict[str, list[SectorDaily]] = {}
+        for row in df.to_dict(orient='records'):
+            sid = str(row['sector_id'])
+            name = str(row.get('sector_name') or sid)
+            names[sid] = name
+            raw_dt = row['trade_date']
+            day = raw_dt.date() if hasattr(raw_dt, 'date') else raw_dt
+            by_sector.setdefault(sid, []).append(
+                SectorDaily(
+                    trade_date=day,
+                    close=_opt_pos(row.get('close')),
+                    amount=_opt_nonneg(row.get('amount')),
+                    pct_change=_opt_finite(row.get('pct_change')),
+                )
+            )
+
+        series_list = [
+            SectorSeries(
+                source=source,
+                sector_type=sector_type,
+                sector_id=sid,
+                sector_name=names[sid],
+                daily=tuple(sorted(by_sector[sid], key=lambda item: item.trade_date)),
+            )
+            for sid in sorted(names)
+        ]
+        return names, series_list
+
     @staticmethod
     def _ensure_aware(value, field):
         if value is None:

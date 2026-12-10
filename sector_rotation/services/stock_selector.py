@@ -1248,7 +1248,7 @@ def _readiness_only_payload(
 
 
 def resolve_selection_for_report(
-    raw_dir: Any,
+    raw_dir: Any | None,
     trading_days: Sequence[date],
     *,
     as_of: date,
@@ -1264,6 +1264,8 @@ def resolve_selection_for_report(
     intraday_fetcher: Any | None = None,
     benchmark_code: str = "000300",
     benchmark_market: int = 1,
+    preloaded_close_series: Mapping[str, list[SectorSeries]] | None = None,
+    preloaded_live_series: Mapping[str, list[SectorSeries]] | None = None,
 ) -> dict[str, Any]:
     """Build or load dual-sector selection payload for HTML report embedding.
 
@@ -1395,24 +1397,38 @@ def resolve_selection_for_report(
             close_baseline=preserved_close,
         )
 
-    raw_path = Path(raw_dir)
-    if not (raw_path / "catalog_GN.json").is_file() or not (raw_path / "catalog_HY.json").is_file():
-        return _readiness_only_payload(
-            trade_date=as_of if report_status == "intraday" else close_day,
-            pit_status=pit_status,
-            readiness_note="原始目录缺少 GN/HY 板块目录与日线，暂无法生成双板块共振选股池。",
-            cfg=cfg,
-            known_at=known_at,
-            report_status=report_status,
-            close_baseline=preserved_close,
+    raw_path = Path(raw_dir) if raw_dir is not None else None
+    if preloaded_close_series is not None:
+        close_series_by_type = {
+            "GN": list(preloaded_close_series.get("GN") or []),
+            "HY": list(preloaded_close_series.get("HY") or []),
+        }
+        if not close_series_by_type["GN"] or not close_series_by_type["HY"]:
+            return _readiness_only_payload(
+                trade_date=as_of if report_status == "intraday" else close_day,
+                pit_status=pit_status,
+                readiness_note="DuckDB 缺少 GN/HY 板块历史日线，暂无法生成双板块共振选股池。",
+                cfg=cfg,
+                known_at=known_at,
+                report_status=report_status,
+                close_baseline=preserved_close,
+            )
+    else:
+        if raw_path is None or not (raw_path / "catalog_GN.json").is_file() or not (raw_path / "catalog_HY.json").is_file():
+            return _readiness_only_payload(
+                trade_date=as_of if report_status == "intraday" else close_day,
+                pit_status=pit_status,
+                readiness_note="原始目录缺少 GN/HY 板块目录与日线，暂无法生成双板块共振选股池。",
+                cfg=cfg,
+                known_at=known_at,
+                report_status=report_status,
+                close_baseline=preserved_close,
+            )
+        _, _, close_series_by_type, _ = load_tdx_probe_series(
+            raw_path, close_calendar, as_of=close_day, include_as_of=True, source=source
         )
 
     benchmark_hist = load_benchmark_csv(resolved_bench, known_at=known_at)
-
-    # Build close baseline payload if needed (either report_status == 'close' or missing preserved_close)
-    _, _, close_series_by_type, _ = load_tdx_probe_series(
-        raw_path, close_calendar, as_of=close_day, include_as_of=True, source=source
-    )
     if report_status == "close":
         payload = build_dual_sector_selection(
             trade_date=close_day,
@@ -1474,9 +1490,16 @@ def resolve_selection_for_report(
     intraday_meta: dict[str, Any] = proj.to_dict()
     intraday_meta["members_base_date"] = close_day.isoformat()
 
-    _, _, live_series_by_type, _ = load_tdx_probe_series(
-        raw_path, intraday_calendar, as_of=as_of, include_as_of=True, source=source
-    )
+    if preloaded_live_series is not None:
+        live_series_by_type = {
+            "GN": list(preloaded_live_series.get("GN") or []),
+            "HY": list(preloaded_live_series.get("HY") or []),
+        }
+    else:
+        assert raw_path is not None
+        _, _, live_series_by_type, _ = load_tdx_probe_series(
+            raw_path, intraday_calendar, as_of=as_of, include_as_of=True, source=source
+        )
     has_today_sector_bars = any(
         any(b.trade_date == as_of for b in s.daily) for s in live_series_by_type["GN"]
     )

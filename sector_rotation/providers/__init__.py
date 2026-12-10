@@ -10,15 +10,15 @@ from .base import (
     Snapshot,
     UnsupportedCapability,
 )
+from .tdx import TdxLiveProvider
+
+
 def get_provider(
-    source: str, interval: float = 1.0, retries: int = 3
+    source: str, interval: float = 0.0, retries: int = 3
 ) -> SectorProvider:
-    """Build a live provider once its P0 data contract has been verified."""
+    """Build a live provider for the requested source."""
     if source == "tdx":
-        raise UnsupportedCapability(
-            "TDX 正式数据源尚未通过 P0：稳定 ID、单位和收盘语义验证完成前，"
-            "仅支持离线 fixture 与 P0 探测"
-        )
+        return TdxLiveProvider(request_interval=interval, max_retries=retries)
     raise ValueError(f"unsupported provider source: {source}")
 
 __all__ = [
@@ -30,5 +30,6 @@ __all__ = [
     "SectorMember",
     "SectorProvider",
     "Snapshot",
+    "TdxLiveProvider",
     "UnsupportedCapability",
 ]

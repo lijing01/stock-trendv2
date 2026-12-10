@@ -69,6 +69,7 @@ class Config:
     validation_max_spread_intraday: float = float(os.getenv('VALIDATION_MAX_SPREAD_INTRADAY', '0.04'))
     validation_min_live_quote_coverage: float = float(os.getenv('VALIDATION_MIN_LIVE_QUOTE_COVERAGE', '0.90'))
     # K-line incremental sync, retry resilience & raw retention (kline-update-optimization.md)
+    tdx_request_interval: float = float(os.getenv('TDX_REQUEST_INTERVAL', '0'))
     tdx_request_retries: int = int(os.getenv('TDX_REQUEST_RETRIES', '3'))
     tdx_retry_backoff: float = float(os.getenv('TDX_RETRY_BACKOFF', '0.25'))
     stock_incremental_min_bars: int = int(os.getenv('STOCK_INCREMENTAL_MIN_BARS', '65'))

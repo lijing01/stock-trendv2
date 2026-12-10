@@ -199,11 +199,13 @@ def test_provider_runtime_does_not_import_or_export_east_money(monkeypatch) -> N
     assert "EastMoneyProvider" not in providers.__all__
 
 
-def test_tdx_live_provider_remains_blocked_by_p0_gate() -> None:
-    from sector_rotation.providers import get_provider
+def test_tdx_live_provider_returned_by_get_provider() -> None:
+    from sector_rotation.providers import TdxLiveProvider, get_provider
 
-    with pytest.raises(UnsupportedCapability, match="尚未通过 P0"):
-        get_provider("tdx", interval=0, retries=1)
+    provider = get_provider("tdx", interval=0, retries=1)
+    assert isinstance(provider, TdxLiveProvider)
+    assert provider.source == "tdx"
+    assert provider._client is None
 
     with pytest.raises(ValueError, match="unsupported provider source"):
         get_provider("em")

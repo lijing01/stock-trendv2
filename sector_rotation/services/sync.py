@@ -22,7 +22,7 @@ def invalid_reason(row):
         return 'negative volume or amount'
     return None
 
-def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quarantine='reports/quarantine.jsonl', coverage_threshold=0.95):
+def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quarantine='reports/quarantine.jsonl', coverage_threshold=0.95, *, now=None):
     if not dates:
         raise ValueError('没有可同步的交易日')
     if not 0 < coverage_threshold <= 1:
@@ -32,7 +32,12 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
     calendar_set = set(calendar)
     if any(day not in calendar_set for day in dates):
         raise ValueError('同步日期必须来自交易日历')
-    started = datetime.now(SHANGHAI)
+    if now is None:
+        started = datetime.now(SHANGHAI)
+    elif now.tzinfo is None:
+        started = now.replace(tzinfo=SHANGHAI)
+    else:
+        started = now.astimezone(SHANGHAI)
     batch = uuid.uuid4().hex
     sectors = provider.list_sectors(sector_type)
     if not sectors:
@@ -45,10 +50,8 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
     fetched_sectors = 0
     skipped_sectors = 0
     successful_sectors = 0
-    # Current providers expose no reliable signal that today's closing bar has
-    # actually been published. Keep today out of formal history until such a
-    # source-specific confirmation is available, even after the local cutoff.
-    final_dates = [day for day in dates if day < started.date() and is_final_date(day, started)]
+    # Enforce post-close 16:00 Asia/Shanghai finality consistently across all sync pipelines.
+    final_dates = [day for day in dates if is_final_date(day, started)]
     current_sector_ids = {sector.sector_id for sector in sectors}
     for sector in chosen:
         try:
@@ -128,7 +131,7 @@ def sync(repo, provider, sector_type, dates, calendar, sector_ids=None, quaranti
                 ).fetchall()
             }
             valid = len(valid_ids & current_sector_ids)
-            if valid < len(sectors) * coverage_threshold or day >= started.date():
+            if valid < len(sectors) * coverage_threshold or not is_final_date(day, started):
                 incomplete_days.append(str(day))
             # A current directory is not a point-in-time historical universe.
             db.execute('''INSERT INTO sector_coverage VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source,sector_type,trade_date) DO UPDATE SET expected_count=excluded.expected_count, valid_count=excluded.valid_count, universe_status=excluded.universe_status, batch_id=excluded.batch_id, as_of=excluded.as_of''',[provider.source,sector_type,day,len(sectors),valid,'universe_unknown',batch,started])

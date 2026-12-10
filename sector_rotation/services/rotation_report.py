@@ -100,6 +100,60 @@ def load_rankings(
     return target_dates, rankings, coverage
 
 
+def rankings_from_series(
+    series_by_type: Mapping[str, list[Any]],
+    trading_days: list[date],
+    *,
+    as_of: date,
+    days: int = 5,
+    top: int = 20,
+    include_as_of: bool = False,
+) -> tuple[list[date], dict[str, dict[date, list[dict]]], dict[str, dict[date, tuple[int, int]]]]:
+    """Rank close-to-close observations directly from in-memory SectorSeries."""
+    if days < 1 or top < 1:
+        raise ValueError("days and top must be positive")
+    calendar = sorted({
+        day for day in trading_days
+        if day < as_of or (include_as_of and day == as_of)
+    })
+    if len(calendar) < days + 1:
+        raise ValueError("交易日历不足以计算五日及其前收盘")
+    target_dates = calendar[-days:]
+    previous = {calendar[index]: calendar[index - 1] for index in range(1, len(calendar))}
+    rankings: dict[str, dict[date, list[dict]]] = {}
+    coverage: dict[str, dict[date, tuple[int, int]]] = {}
+
+    for type_name in TYPE_LABELS:
+        sectors = list(series_by_type.get(type_name) or [])
+        daily: dict[date, list[dict]] = {day: [] for day in target_dates}
+        for sector in sectors:
+            by_day = {bar.trade_date: bar for bar in sector.daily}
+            for day in target_dates:
+                bar = by_day.get(day)
+                if bar is None:
+                    continue
+                pct = bar.pct_change
+                if pct is None or not math.isfinite(float(pct)):
+                    prev_bar = by_day.get(previous[day])
+                    curr_c = _finite_positive(bar.close)
+                    prev_c = _finite_positive(prev_bar.close) if prev_bar is not None else None
+                    if curr_c is None or prev_c is None:
+                        continue
+                    pct = (curr_c / prev_c - 1.0) * 100.0
+                daily[day].append({
+                    "sector_id": sector.sector_id,
+                    "sector_name": sector.sector_name,
+                    "pct_change": float(pct),
+                })
+        rankings[type_name] = {}
+        coverage[type_name] = {}
+        for day in target_dates:
+            rows = sorted(daily[day], key=lambda row: (-row["pct_change"], row["sector_id"]))
+            rankings[type_name][day] = rows[:top]
+            coverage[type_name][day] = (len(rows), len(sectors))
+    return target_dates, rankings, coverage
+
+
 def _fmt_pct_span(value: float | None) -> str:
     if value is None:
         return '<span class="flat">—</span>'
