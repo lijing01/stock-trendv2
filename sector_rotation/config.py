@@ -77,6 +77,19 @@ class Config:
     stock_ex_rights_price_diff: float = float(os.getenv('STOCK_EX_RIGHTS_PRICE_DIFF', '0.01'))
     raw_retain_intraday_batches: int = int(os.getenv('RAW_RETAIN_INTRADAY_BATCHES', '3'))
     raw_retain_close_days: int = int(os.getenv('RAW_RETAIN_CLOSE_DAYS', '7'))
+    # TDX market regime scoring & validation defaults (tdx-market-regime-scoring.md)
+    regime_weight_index_trend: float = float(os.getenv('REGIME_WEIGHT_INDEX_TREND', '0.25'))
+    regime_weight_volume: float = float(os.getenv('REGIME_WEIGHT_VOLUME', '0.20'))
+    regime_weight_breadth: float = float(os.getenv('REGIME_WEIGHT_BREADTH', '0.25'))
+    regime_weight_zt_emotion: float = float(os.getenv('REGIME_WEIGHT_ZT_EMOTION', '0.20'))
+    regime_weight_capital: float = float(os.getenv('REGIME_WEIGHT_CAPITAL', '0.10'))
+    regime_strong_threshold: float = float(os.getenv('REGIME_STRONG_THRESHOLD', '80.0'))
+    regime_neutral_threshold: float = float(os.getenv('REGIME_NEUTRAL_THRESHOLD', '60.0'))
+    regime_zt_mode: str = os.getenv('REGIME_ZT_MODE', 'tdx_v1')
+    regime_min_history_days: int = int(os.getenv('REGIME_MIN_HISTORY_DAYS', '5'))
+    regime_capital_min_coverage: float = float(os.getenv('REGIME_CAPITAL_MIN_COVERAGE', '0.80'))
+    validation_max_market_amount_warn_diff: float = float(os.getenv('VALIDATION_MAX_MARKET_AMOUNT_WARN_DIFF', '0.02'))
+    validation_max_market_amount_block_diff: float = float(os.getenv('VALIDATION_MAX_MARKET_AMOUNT_BLOCK_DIFF', '0.10'))
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -142,4 +155,21 @@ class Config:
             "validation_max_spread_close": self.validation_max_spread_close,
             "validation_max_spread_intraday": self.validation_max_spread_intraday,
             "validation_min_live_quote_coverage": self.validation_min_live_quote_coverage,
+            "validation_max_market_amount_warn_diff": self.validation_max_market_amount_warn_diff,
+            "validation_max_market_amount_block_diff": self.validation_max_market_amount_block_diff,
+        }
+
+    def regime_parameters(self) -> dict:
+        return {
+            "regime_weight_index_trend": self.regime_weight_index_trend,
+            "regime_weight_volume": self.regime_weight_volume,
+            "regime_weight_breadth": self.regime_weight_breadth,
+            "regime_weight_zt_emotion": self.regime_weight_zt_emotion,
+            "regime_weight_capital": self.regime_weight_capital,
+            "regime_strong_threshold": self.regime_strong_threshold,
+            "regime_neutral_threshold": self.regime_neutral_threshold,
+            "regime_zt_mode": self.regime_zt_mode,
+            "regime_min_history_days": self.regime_min_history_days,
+            "regime_capital_min_coverage": self.regime_capital_min_coverage,
+            "defaults_status": "research_unverified_defaults",
         }

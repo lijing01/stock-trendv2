@@ -553,6 +553,120 @@ def validate_date_alignment(
     }
 
 
+CORE_MARKET_INDEX_CODES: tuple[str, ...] = (
+    "000001",
+    "000300",
+    "399001",
+    "399106",
+    "880003",
+)
+
+
+def validate_market_regime_data(
+    *,
+    target_date: date,
+    report_status: str,
+    core_index_latest_dates: Mapping[str, date | None],
+    index_all_a_amount: float | None = None,
+    stock_sum_amount: float | None = None,
+    capital_snapshot_date: date | None = None,
+    capital_coverage_ratio: float | None = None,
+    capital_present: bool = False,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Validate core index date alignment, full-A turnover cross-check, and capital snapshot freshness."""
+    cfg = config or Config()
+    warnings: list[str] = []
+    errors: list[str] = []
+    status = "pass"
+
+    lagging: list[str] = []
+    missing_intraday: list[str] = []
+    for code in CORE_MARKET_INDEX_CODES:
+        latest = core_index_latest_dates.get(code)
+        if report_status == "close":
+            if latest is None or latest != target_date:
+                lagging.append(f"{code}({latest.isoformat() if latest else '缺失'})")
+        else:
+            if latest is None:
+                missing_intraday.append(code)
+
+    if lagging:
+        status = _merge_status(status, "block")
+        errors.append(
+            f"核心指数收盘日期未对齐目标日 {target_date.isoformat()}：" + "、".join(lagging)
+        )
+    if missing_intraday:
+        status = _merge_status(status, "warn")
+        warnings.append(
+            "盘中核心指数缺少实时/历史K线：" + "、".join(missing_intraday)
+        )
+
+    idx_amt = _finite(index_all_a_amount)
+    stk_amt = _finite(stock_sum_amount)
+    rel_diff: float | None = None
+    if idx_amt is not None and idx_amt > 0 and stk_amt is not None and stk_amt > 0:
+        rel_diff = abs(idx_amt - stk_amt) / max(idx_amt, stk_amt)
+        if rel_diff > cfg.validation_max_market_amount_block_diff:
+            status = _merge_status(status, "block")
+            errors.append(
+                f"全A成交额交叉核验失败：通达信全A(880003) {idx_amt / 1e8:.1f}亿 vs "
+                f"个股汇总 {stk_amt / 1e8:.1f}亿（偏差 {rel_diff:.1%} > 阻断阈值 "
+                f"{cfg.validation_max_market_amount_block_diff:.0%}）"
+            )
+        elif rel_diff > cfg.validation_max_market_amount_warn_diff:
+            status = _merge_status(status, "warn")
+            warnings.append(
+                f"全A成交额交叉核验偏离：通达信全A(880003) {idx_amt / 1e8:.1f}亿 vs "
+                f"个股汇总 {stk_amt / 1e8:.1f}亿（偏差 {rel_diff:.1%} > 告警阈值 "
+                f"{cfg.validation_max_market_amount_warn_diff:.0%}）"
+            )
+
+    capital_valid = bool(capital_present)
+    cov_val = _finite(capital_coverage_ratio)
+    if capital_snapshot_date is not None and capital_snapshot_date != target_date:
+        capital_valid = False
+        status = _merge_status(status, "warn")
+        warnings.append(
+            f"主力资金快照日期({capital_snapshot_date.isoformat()})与目标日({target_date.isoformat()})不一致，"
+            "已降级为四因子轻量模型(market_regime_light_v1)"
+        )
+    if cov_val is not None and cov_val < cfg.regime_capital_min_coverage:
+        capital_valid = False
+        status = _merge_status(status, "warn")
+        warnings.append(
+            f"主力资金非零覆盖率 {cov_val:.1%} 低于阈值 {cfg.regime_capital_min_coverage:.0%}，"
+            "已降级为四因子轻量模型(market_regime_light_v1)"
+        )
+
+    return {
+        "name": "market_regime_data",
+        "label": "市场环境指数与资金核验",
+        "status": status,
+        "skipped": False,
+        "metrics": {
+            "target_date": target_date.isoformat(),
+            "report_status": report_status,
+            "core_index_latest_dates": {
+                code: (
+                    core_index_latest_dates[code].isoformat()
+                    if core_index_latest_dates.get(code) is not None
+                    else None
+                )
+                for code in CORE_MARKET_INDEX_CODES
+            },
+            "index_all_a_amount": idx_amt,
+            "stock_sum_amount": stk_amt,
+            "market_amount_diff_ratio": round(rel_diff, 4) if rel_diff is not None else None,
+            "capital_snapshot_date": capital_snapshot_date.isoformat() if capital_snapshot_date else None,
+            "capital_coverage_ratio": round(cov_val, 4) if cov_val is not None else None,
+            "capital_valid": capital_valid,
+        },
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
 def build_run_validation_report(
     checks: Sequence[Mapping[str, Any]],
     *,
@@ -578,6 +692,7 @@ def build_run_validation_report(
     cat_metrics = (by_name.get("catalog_drift") or {}).get("metrics") or {}
     ic_metrics = (by_name.get("index_constituent_consistency") or {}).get("metrics") or {}
     ms_metrics = (by_name.get("members_sync") or {}).get("metrics") or {}
+    mr_metrics = (by_name.get("market_regime_data") or {}).get("metrics") or {}
 
     status_labels = {"pass": "通过", "warn": "告警", "block": "阻断"}
     summary = {
@@ -590,6 +705,7 @@ def build_run_validation_report(
         "pearson_corr": ic_metrics.get("pearson_corr"),
         "divergent_count": ic_metrics.get("divergent_count"),
         "stock_sync_rate": ms_metrics.get("stock_sync_rate"),
+        "market_amount_diff_ratio": mr_metrics.get("market_amount_diff_ratio"),
         "warning_count": len(all_warnings),
         "error_count": len(all_errors),
     }

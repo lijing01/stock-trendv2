@@ -566,3 +566,524 @@ class SectorRepository:
                ORDER BY sector_id''',
             [source, sector_type, trade_date, cutoff, cutoff],
         ).df()
+
+    def upsert_index_daily(self, rows):
+        """Atomically upsert core index daily bars by (source, index_code, trade_date)."""
+        values = []
+        for row in rows:
+            fetched_at = self._ensure_aware(row['fetched_at'], 'fetched_at')
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            values.append([
+                row['source'],
+                str(row['index_code']),
+                row['trade_date'],
+                row.get('index_name'),
+                row.get('market'),
+                row.get('open'),
+                row.get('high'),
+                row.get('low'),
+                row.get('close'),
+                row.get('pct_change'),
+                row.get('volume'),
+                row.get('amount'),
+                fetched_at,
+                available_at,
+                row.get('status', 'final'),
+            ])
+        if not values:
+            return 0
+        keys = [(row[0], row[1], row[2]) for row in values]
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM index_daily
+                   WHERE source=? AND index_code=? AND trade_date=?''',
+                keys,
+            )
+            self.db.executemany(
+                '''INSERT INTO index_daily
+                   (source, index_code, trade_date, index_name, market,
+                    open, high, low, close, pct_change, volume, amount,
+                    fetched_at, available_at, status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def index_daily_history(self, source, index_codes, *, end_date, as_of=None, start_date=None):
+        """Load final index daily bars up to end_date honoring PIT available_at <= as_of."""
+        import pandas as pd
+
+        codes = sorted({str(c) for c in index_codes})
+        if not codes or not self._table_columns('index_daily'):
+            return pd.DataFrame()
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        placeholders = ','.join('?' for _ in codes)
+        params = [source, *codes, end_date, start_date, start_date, cutoff, cutoff]
+        return self.db.execute(
+            f'''SELECT * FROM index_daily
+                WHERE source=? AND index_code IN ({placeholders})
+                  AND trade_date <= ?
+                  AND (? IS NULL OR trade_date >= ?)
+                  AND status='final'
+                  AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                ORDER BY index_code, trade_date''',
+            params,
+        ).df()
+
+    def latest_index_dates(self, source, index_codes, *, as_of=None):
+        """Return {index_code: max_trade_date} for final rows visible at as_of."""
+        codes = sorted({str(c) for c in index_codes})
+        if not codes or not self._table_columns('index_daily'):
+            return {}
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        placeholders = ','.join('?' for _ in codes)
+        rows = self.db.execute(
+            f'''SELECT index_code, MAX(trade_date)
+                FROM index_daily
+                WHERE source=? AND index_code IN ({placeholders})
+                  AND status='final'
+                  AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                GROUP BY index_code''',
+            [source, *codes, cutoff, cutoff],
+        ).fetchall()
+        result = {}
+        for code, dt in rows:
+            if dt is not None:
+                result[str(code)] = dt.date() if hasattr(dt, 'date') else dt
+        return result
+
+    def upsert_market_capital_daily(self, rows):
+        """Atomically upsert daily market capital snapshot(s) by (source, trade_date)."""
+        if isinstance(rows, dict):
+            rows = [rows]
+        values = []
+        for row in rows:
+            fetched_at = self._ensure_aware(row['fetched_at'], 'fetched_at')
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            values.append([
+                row['source'],
+                row['trade_date'],
+                row.get('main_net_amount'),
+                row.get('main_buy_net_amount'),
+                row.get('total_amount'),
+                row.get('covered_stocks'),
+                row.get('non_zero_stocks'),
+                row.get('server_update_date'),
+                row.get('server_update_time'),
+                fetched_at,
+                available_at,
+                row.get('status', 'final'),
+            ])
+        if not values:
+            return 0
+        keys = [(row[0], row[1]) for row in values]
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM market_capital_daily
+                   WHERE source=? AND trade_date=?''',
+                keys,
+            )
+            self.db.executemany(
+                '''INSERT INTO market_capital_daily
+                   (source, trade_date, main_net_amount, main_buy_net_amount,
+                    total_amount, covered_stocks, non_zero_stocks,
+                    server_update_date, server_update_time, fetched_at,
+                    available_at, status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def market_capital_on_date(self, source, trade_date, *, as_of=None):
+        """Load confirmed daily market capital flow snapshot visible at as_of."""
+        if not self._table_columns('market_capital_daily'):
+            return None
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        row = self.db.execute(
+            '''SELECT source, trade_date, main_net_amount, main_buy_net_amount,
+                 total_amount, covered_stocks, non_zero_stocks,
+                 server_update_date, server_update_time, fetched_at,
+                 available_at, status
+               FROM market_capital_daily
+               WHERE source=? AND trade_date=? AND status='final'
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+               LIMIT 1''',
+            [source, trade_date, cutoff, cutoff],
+        ).fetchone()
+        if row is None:
+            return None
+        td = row[1].date() if hasattr(row[1], 'date') else row[1]
+        upd_d = row[7].date() if hasattr(row[7], 'date') else row[7]
+        return {
+            'source': row[0],
+            'trade_date': td,
+            'main_net_amount': float(row[2]) if row[2] is not None else None,
+            'main_buy_net_amount': float(row[3]) if row[3] is not None else None,
+            'total_amount': float(row[4]) if row[4] is not None else None,
+            'covered_stocks': int(row[5]) if row[5] is not None else None,
+            'non_zero_stocks': int(row[6]) if row[6] is not None else None,
+            'server_update_date': upd_d,
+            'server_update_time': str(row[8]) if row[8] is not None else None,
+            'fetched_at': row[9],
+            'available_at': row[10],
+            'status': row[11],
+        }
+
+    def upsert_market_regime_daily(self, rows):
+        """Atomically upsert daily market regime score(s) by (source, trade_date, model_version)."""
+        if isinstance(rows, dict):
+            rows = [rows]
+        values = []
+        for row in rows:
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            raw_obs = row.get('raw_observations')
+            zt_fb = row.get('zt_feedback')
+            values.append([
+                row['source'],
+                row['trade_date'],
+                row['model_version'],
+                row.get('total_score'),
+                row.get('regime_label'),
+                row.get('advice'),
+                row.get('index_trend_score'),
+                row.get('volume_score'),
+                row.get('breadth_score'),
+                row.get('zt_emotion_score'),
+                row.get('capital_score'),
+                json.dumps(raw_obs, ensure_ascii=False) if not isinstance(raw_obs, str) else raw_obs,
+                json.dumps(zt_fb, ensure_ascii=False) if not isinstance(zt_fb, str) else zt_fb,
+                available_at,
+                row.get('data_status'),
+            ])
+        if not values:
+            return 0
+        keys = [(row[0], row[1], row[2]) for row in values]
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM market_regime_daily
+                   WHERE source=? AND trade_date=? AND model_version=?''',
+                keys,
+            )
+            self.db.executemany(
+                '''INSERT INTO market_regime_daily
+                   (source, trade_date, model_version, total_score, regime_label,
+                    advice, index_trend_score, volume_score, breadth_score,
+                    zt_emotion_score, capital_score, raw_observations, zt_feedback,
+                    available_at, data_status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    @staticmethod
+    def _decode_regime_row(row):
+        td = row[1].date() if hasattr(row[1], 'date') else row[1]
+        raw_obs = json.loads(row[11]) if isinstance(row[11], str) else row[11]
+        zt_fb = json.loads(row[12]) if isinstance(row[12], str) else row[12]
+        return {
+            'source': row[0],
+            'trade_date': td,
+            'model_version': row[2],
+            'total_score': float(row[3]) if row[3] is not None else None,
+            'regime_label': row[4],
+            'advice': row[5],
+            'index_trend_score': float(row[6]) if row[6] is not None else None,
+            'volume_score': float(row[7]) if row[7] is not None else None,
+            'breadth_score': float(row[8]) if row[8] is not None else None,
+            'zt_emotion_score': float(row[9]) if row[9] is not None else None,
+            'capital_score': float(row[10]) if row[10] is not None else None,
+            'raw_observations': raw_obs,
+            'zt_feedback': zt_fb,
+            'available_at': row[13],
+            'data_status': row[14],
+        }
+
+    def market_regime_on_date(self, source, trade_date, *, model_version=None, as_of=None):
+        """Load persisted market regime score for trade_date honoring as_of."""
+        if not self._table_columns('market_regime_daily'):
+            return None
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        if model_version is not None:
+            row = self.db.execute(
+                '''SELECT source, trade_date, model_version, total_score, regime_label,
+                     advice, index_trend_score, volume_score, breadth_score,
+                     zt_emotion_score, capital_score, raw_observations, zt_feedback,
+                     available_at, data_status
+                   FROM market_regime_daily
+                   WHERE source=? AND trade_date=? AND model_version=?
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   LIMIT 1''',
+                [source, trade_date, model_version, cutoff, cutoff],
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                '''SELECT source, trade_date, model_version, total_score, regime_label,
+                     advice, index_trend_score, volume_score, breadth_score,
+                     zt_emotion_score, capital_score, raw_observations, zt_feedback,
+                     available_at, data_status
+                   FROM market_regime_daily
+                   WHERE source=? AND trade_date=?
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   ORDER BY CASE WHEN model_version='market_regime_full_v1' THEN 0 ELSE 1 END,
+                            model_version
+                   LIMIT 1''',
+                [source, trade_date, cutoff, cutoff],
+            ).fetchone()
+        return self._decode_regime_row(row) if row is not None else None
+
+    def latest_close_market_regime(self, source, *, before_date, model_version=None, as_of=None):
+        """Load latest confirmed close market regime strictly before before_date."""
+        if not self._table_columns('market_regime_daily'):
+            return None
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        if model_version is not None:
+            row = self.db.execute(
+                '''SELECT source, trade_date, model_version, total_score, regime_label,
+                     advice, index_trend_score, volume_score, breadth_score,
+                     zt_emotion_score, capital_score, raw_observations, zt_feedback,
+                     available_at, data_status
+                   FROM market_regime_daily
+                   WHERE source=? AND trade_date < ? AND model_version=?
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   ORDER BY trade_date DESC
+                   LIMIT 1''',
+                [source, before_date, model_version, cutoff, cutoff],
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                '''SELECT source, trade_date, model_version, total_score, regime_label,
+                     advice, index_trend_score, volume_score, breadth_score,
+                     zt_emotion_score, capital_score, raw_observations, zt_feedback,
+                     available_at, data_status
+                   FROM market_regime_daily
+                   WHERE source=? AND trade_date < ?
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   ORDER BY trade_date DESC,
+                            CASE WHEN model_version='market_regime_full_v1' THEN 0 ELSE 1 END
+                   LIMIT 1''',
+                [source, before_date, cutoff, cutoff],
+            ).fetchone()
+        return self._decode_regime_row(row) if row is not None else None
+
+    def market_breadth_history(self, source, *, end_date, as_of=None, limit=25):
+        """Aggregate daily full-A breadth, limit-up/down counts and turnover from stock_daily."""
+        if not self._table_columns('stock_daily'):
+            return []
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        rows = self.db.execute(
+            '''SELECT trade_date,
+                 COUNT(*) AS total_stocks,
+                 SUM(CASE WHEN NOT COALESCE(is_suspended, false) THEN 1 ELSE 0 END) AS active_stocks,
+                 SUM(CASE WHEN COALESCE(is_suspended, false) THEN 1 ELSE 0 END) AS suspended_stocks,
+                 SUM(CASE WHEN NOT COALESCE(is_suspended, false) AND pct_change > 0 THEN 1 ELSE 0 END) AS up_count,
+                 SUM(CASE WHEN NOT COALESCE(is_suspended, false) AND pct_change < 0 THEN 1 ELSE 0 END) AS down_count,
+                 SUM(CASE WHEN NOT COALESCE(is_suspended, false) AND pct_change = 0 THEN 1 ELSE 0 END) AS flat_count,
+                 SUM(CASE WHEN COALESCE(is_limit_up, false) THEN 1 ELSE 0 END) AS zt_all,
+                 SUM(CASE WHEN COALESCE(is_limit_down, false) THEN 1 ELSE 0 END) AS dt_all,
+                 SUM(CASE WHEN COALESCE(is_limit_up, false) AND NOT COALESCE(is_st, false) THEN 1 ELSE 0 END) AS zt_nonst,
+                 SUM(CASE WHEN COALESCE(is_limit_down, false) AND NOT COALESCE(is_st, false) THEN 1 ELSE 0 END) AS dt_nonst,
+                 SUM(COALESCE(amount, 0.0)) AS stock_sum_amount
+               FROM stock_daily
+               WHERE source=? AND status='final' AND trade_date <= ?
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+               GROUP BY trade_date
+               ORDER BY trade_date DESC
+               LIMIT ?''',
+            [source, end_date, cutoff, cutoff, int(limit)],
+        ).fetchall()
+        result = []
+        for row in reversed(rows):
+            td = row[0].date() if hasattr(row[0], 'date') else row[0]
+            result.append({
+                'trade_date': td,
+                'total_stocks': int(row[1] or 0),
+                'active_stocks': int(row[2] or 0),
+                'suspended_stocks': int(row[3] or 0),
+                'up_count': int(row[4] or 0),
+                'down_count': int(row[5] or 0),
+                'flat_count': int(row[6] or 0),
+                'zt_all': int(row[7] or 0),
+                'dt_all': int(row[8] or 0),
+                'zt_nonst': int(row[9] or 0),
+                'dt_nonst': int(row[10] or 0),
+                'stock_sum_amount': float(row[11] or 0.0),
+            })
+        return result
+
+    def zt_streak_and_feedback(self, source, *, trade_date, prev_trade_date=None, as_of=None, lookback_days=25):
+        """Compute today's limit-up streaks and yesterday's non-ST ZT cohort today feedback."""
+        if not self._table_columns('stock_daily'):
+            return {
+                'today_zt_all': 0,
+                'today_zt_nonst': 0,
+                'streak_count_all': 0,
+                'max_streak_all': 0,
+                'streak_count_nonst': 0,
+                'max_streak_nonst': 0,
+                'top_streaks_nonst': [],
+                'prev_zt_rows': [],
+            }
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        # Find the last `lookback_days` distinct trade_dates <= trade_date visible at cutoff
+        date_rows = self.db.execute(
+            '''SELECT DISTINCT trade_date FROM stock_daily
+               WHERE source=? AND status='final' AND trade_date <= ?
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+               ORDER BY trade_date DESC LIMIT ?''',
+            [source, trade_date, cutoff, cutoff, int(lookback_days)],
+        ).fetchall()
+        recent_dates = [r[0].date() if hasattr(r[0], 'date') else r[0] for r in date_rows]
+        if not recent_dates or recent_dates[0] != trade_date:
+            today_zt_all = 0
+            today_zt_nonst = 0
+            streak_all = []
+            streak_nonst = []
+        else:
+            min_dt = recent_dates[-1]
+            # Only fetch history for stocks that are limit-up on trade_date
+            rows = self.db.execute(
+                '''WITH today_zt AS (
+                     SELECT stock_code FROM stock_daily
+                     WHERE source=? AND status='final' AND trade_date=?
+                       AND COALESCE(is_limit_up, false)
+                       AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   )
+                   SELECT d.stock_code, d.stock_name, d.trade_date,
+                          COALESCE(d.is_limit_up, false) AS is_zt,
+                          COALESCE(d.is_suspended, false) AS is_susp,
+                          COALESCE(d.is_st, false) AS is_st
+                   FROM stock_daily d
+                   JOIN today_zt z ON z.stock_code = d.stock_code
+                   WHERE d.source=? AND d.status='final'
+                     AND d.trade_date >= ? AND d.trade_date <= ?
+                     AND (? IS NULL OR (d.available_at IS NOT NULL AND d.available_at <= ?))
+                   ORDER BY d.stock_code, d.trade_date DESC''',
+                [source, trade_date, cutoff, cutoff, source, min_dt, trade_date, cutoff, cutoff],
+            ).fetchall()
+            by_code = {}
+            for code, name, td, is_zt, is_susp, is_st in rows:
+                day = td.date() if hasattr(td, 'date') else td
+                by_code.setdefault(str(code), []).append((day, bool(is_zt), bool(is_susp), bool(is_st), name))
+            streak_all = []
+            streak_nonst = []
+            for code, hist in by_code.items():
+                if not hist or hist[0][0] != trade_date or not hist[0][1]:
+                    continue
+                s = 0
+                for _, is_zt, is_susp, _, _ in hist:
+                    if is_susp:
+                        continue
+                    if is_zt:
+                        s += 1
+                    else:
+                        break
+                name_str = str(hist[0][4]) if hist[0][4] else code
+                is_st_today = hist[0][3]
+                streak_all.append((s, code, name_str))
+                if not is_st_today:
+                    streak_nonst.append((s, code, name_str))
+            today_zt_all = len(streak_all)
+            today_zt_nonst = len(streak_nonst)
+
+        prev_zt_rows = []
+        if prev_trade_date is not None:
+            fb_rows = self.db.execute(
+                '''SELECT y.stock_code, y.stock_name,
+                     t.pct_change,
+                     COALESCE(t.is_limit_up, false) AS today_zt,
+                     COALESCE(t.is_limit_down, false) AS today_dt,
+                     COALESCE(t.is_suspended, false) AS today_susp,
+                     t.close
+                   FROM stock_daily y
+                   LEFT JOIN stock_daily t
+                     ON t.source = y.source AND t.stock_code = y.stock_code
+                     AND t.trade_date = ? AND t.status='final'
+                     AND (? IS NULL OR (t.available_at IS NOT NULL AND t.available_at <= ?))
+                   WHERE y.source=? AND y.status='final' AND y.trade_date = ?
+                     AND COALESCE(y.is_limit_up, false) AND NOT COALESCE(y.is_st, false)
+                     AND (? IS NULL OR (y.available_at IS NOT NULL AND y.available_at <= ?))
+                   ORDER BY y.stock_code''',
+                [trade_date, cutoff, cutoff, source, prev_trade_date, cutoff, cutoff],
+            ).fetchall()
+            for code, name, pct, t_zt, t_dt, t_susp, t_close in fb_rows:
+                prev_zt_rows.append({
+                    'stock_code': str(code),
+                    'stock_name': str(name) if name else str(code),
+                    'today_pct_change': float(pct) if pct is not None else None,
+                    'today_is_limit_up': bool(t_zt) if t_close is not None else False,
+                    'today_is_limit_down': bool(t_dt) if t_close is not None else False,
+                    'today_is_suspended': bool(t_susp) if t_close is not None else False,
+                    'today_close': float(t_close) if t_close is not None else None,
+                })
+
+        streak_nonst_sorted = sorted(streak_nonst, key=lambda x: (-x[0], x[1]))
+        return {
+            'today_zt_all': today_zt_all,
+            'today_zt_nonst': today_zt_nonst,
+            'streak_count_all': sum(1 for s, _, _ in streak_all if s >= 2),
+            'max_streak_all': max((s for s, _, _ in streak_all), default=0),
+            'streak_count_nonst': sum(1 for s, _, _ in streak_nonst if s >= 2),
+            'max_streak_nonst': max((s for s, _, _ in streak_nonst), default=0),
+            'top_streaks_nonst': [
+                {'stock_code': code, 'stock_name': name, 'streak': s}
+                for s, code, name in streak_nonst_sorted[:8]
+            ],
+            'prev_zt_rows': prev_zt_rows,
+        }
+
+    def industry_day_returns(self, source, trade_date, prev_trade_date, *, as_of=None):
+        """Compute industry (HY) up/down/flat counts and top/bottom sectors on trade_date."""
+        if not self._table_columns('sector_daily') or prev_trade_date is None:
+            return {'hy_total': 0, 'hy_up': 0, 'hy_down': 0, 'hy_flat': 0, 'top': [], 'bottom': []}
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        rows = self.db.execute(
+            '''SELECT t.sector_id, t.sector_name, t.close, p.close AS prev_close, t.pct_change
+               FROM sector_daily t
+               LEFT JOIN sector_daily p
+                 ON p.source = t.source AND p.sector_type = t.sector_type
+                 AND p.sector_id = t.sector_id AND p.trade_date = ? AND p.status='final'
+                 AND (? IS NULL OR (p.available_at IS NOT NULL AND p.available_at <= ?))
+               WHERE t.source=? AND t.sector_type='industry' AND t.trade_date = ?
+                 AND t.status='final'
+                 AND (? IS NULL OR (t.available_at IS NOT NULL AND t.available_at <= ?))
+               ORDER BY t.sector_id''',
+            [prev_trade_date, cutoff, cutoff, source, trade_date, cutoff, cutoff],
+        ).fetchall()
+        items = []
+        for sid, sname, curr_c, prev_c, pct_col in rows:
+            pct = None
+            if pct_col is not None:
+                try:
+                    v = float(pct_col)
+                    if v == v:
+                        pct = v
+                except (TypeError, ValueError):
+                    pass
+            if pct is None and curr_c is not None and prev_c is not None and float(prev_c) > 0:
+                pct = (float(curr_c) / float(prev_c) - 1.0) * 100.0
+            if pct is not None:
+                items.append({'sector_id': str(sid), 'sector_name': str(sname), 'pct_change': round(pct, 2)})
+        items.sort(key=lambda r: (-r['pct_change'], r['sector_id']))
+        return {
+            'hy_total': len(items),
+            'hy_up': sum(1 for r in items if r['pct_change'] > 0),
+            'hy_down': sum(1 for r in items if r['pct_change'] < 0),
+            'hy_flat': sum(1 for r in items if r['pct_change'] == 0),
+            'top': items[:5],
+            'bottom': list(reversed(items[-3:])) if len(items) >= 3 else list(reversed(items)),
+        }
