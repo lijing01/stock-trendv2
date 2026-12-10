@@ -162,7 +162,7 @@ def _stock_ma(by_day: Mapping[date, StockDailyBar], days: Sequence[date], window
         bar = by_day.get(day)
         if bar is None:
             return None
-        close = _finite_pos(bar.close)
+        close = _finite_pos(bar.eff_close)
         if close is None:
             return None
         closes.append(close)
@@ -176,8 +176,8 @@ def _stock_return(by_day: Mapping[date, StockDailyBar], days: Sequence[date], pe
     prev_bar = by_day.get(days[-periods - 1])
     if curr_bar is None or prev_bar is None:
         return None
-    curr = _finite_pos(curr_bar.close)
-    prev = _finite_pos(prev_bar.close)
+    curr = _finite_pos(curr_bar.eff_close)
+    prev = _finite_pos(prev_bar.eff_close)
     if curr is None or prev is None:
         return None
     return curr / prev - 1.0
@@ -235,7 +235,7 @@ def _evaluate_surge_pullback(
         bar = by_day.get(days[idx])
         if bar is None or bar.is_suspended:
             continue
-        c = _finite_pos(bar.close)
+        c = _finite_pos(bar.eff_close)
         if c is not None and (peak_close is None or c >= peak_close):
             peak_close = c
             peak_idx = idx
@@ -252,7 +252,7 @@ def _evaluate_surge_pullback(
         bar = by_day.get(days[idx])
         if bar is None or bar.is_suspended:
             continue
-        c = _finite_pos(bar.close)
+        c = _finite_pos(bar.eff_close)
         if c is not None and (base_close is None or c <= base_close):
             base_close = c
             base_idx = idx
@@ -315,8 +315,8 @@ def _evaluate_surge_pullback(
             is_up = pct > 0
         else:
             prev_bar = by_day.get(days[idx - 1])
-            curr_c = _finite_pos(bar.close)
-            prev_c = _finite_pos(prev_bar.close) if prev_bar is not None else None
+            curr_c = _finite_pos(bar.eff_close)
+            prev_c = _finite_pos(prev_bar.eff_close) if prev_bar is not None else None
             is_up = curr_c is not None and prev_c is not None and curr_c > prev_c
         if is_up:
             surge_up_amts.append(amt)
@@ -548,7 +548,7 @@ def screen_strong_stocks(
         prev_ma10 = _stock_ma(by_day, days, 10, end_offset=1)
         ma20 = _stock_ma(by_day, days, 20, end_offset=0)
         prev_ma20 = _stock_ma(by_day, days, 20, end_offset=1)
-        close_val = _finite_pos(today.close)
+        close_val = _finite_pos(today.eff_close)
         today_amt = _finite_pos(today.amount)
         trend_passed = (
             close_val is not None
@@ -625,7 +625,7 @@ def screen_strong_stocks(
             if d in by_day and not by_day[d].is_suspended and _finite_pos(by_day[d].amount) is not None
         ]
         prior5_avg = sum(prior5_amts) / len(prior5_amts) if len(prior5_amts) == 5 else None
-        open_val = _finite_pos(today.open)
+        open_val = _finite_pos(today.eff_open)
         high_volume_bearish = bool(
             prior5_avg is not None
             and today_amt is not None

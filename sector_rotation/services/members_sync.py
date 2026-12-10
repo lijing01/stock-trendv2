@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..config import Config
-from .breadth import SectorBreadth, StockDailyBar, compute_sector_breadth, enrich_stock_bar
+from .breadth import (
+    SectorBreadth,
+    StockDailyBar,
+    compute_sector_breadth,
+    enrich_stock_bar,
+    infer_price_limit_ratio,
+)
 from .calendar import SHANGHAI, is_final_date
 from .data_validation import validate_members_sync_result
 
@@ -33,6 +41,11 @@ def _finite_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _finite_positive(value: Any) -> float | None:
+    parsed = _finite_float(value)
+    return parsed if parsed is not None and parsed > 0 else None
 
 
 def _records_from_table(data: Any) -> list[dict[str, Any]]:
@@ -84,6 +97,17 @@ def _normalize_member_records(
     return [dedup[key] for key in sorted(dedup)]
 
 
+def _parse_bar_date(row: Mapping[str, Any]) -> date | None:
+    raw_dt = row.get("datetime") or row.get("trade_date") or row.get("date")
+    if raw_dt is None:
+        return None
+    if isinstance(raw_dt, datetime):
+        return raw_dt.date()
+    if isinstance(raw_dt, date):
+        return raw_dt
+    return date.fromisoformat(str(raw_dt)[:10])
+
+
 def _normalize_stock_kline(
     stock_code: str,
     stock_name: str | None,
@@ -91,51 +115,118 @@ def _normalize_stock_kline(
     records: Sequence[Mapping[str, Any]],
     *,
     max_date: date,
+    qfq_records: Sequence[Mapping[str, Any]] | None = None,
+    trade_date_pre_close: float | None = None,
+    trade_date: date | None = None,
 ) -> list[StockDailyBar]:
     by_date: dict[date, dict[str, Any]] = {}
     for row in records:
-        raw_dt = row.get("datetime") or row.get("trade_date") or row.get("date")
-        if raw_dt is None:
-            continue
-        day = raw_dt.date() if isinstance(raw_dt, datetime) else date.fromisoformat(str(raw_dt)[:10])
-        if day > max_date:
+        day = _parse_bar_date(row)
+        if day is None or day > max_date:
             continue
         by_date[day] = dict(row)
 
+    qfq_by_date: dict[date, dict[str, Any]] = {}
+    if qfq_records is not None:
+        for row in qfq_records:
+            day = _parse_bar_date(row)
+            if day is None or day > max_date:
+                continue
+            qfq_by_date[day] = dict(row)
+
     ordered_days = sorted(by_date)
-    bars: list[StockDailyBar] = []
-    prev_close_val: float | None = None
+    raw_entries: list[dict[str, Any]] = []
     for day in ordered_days:
         row = by_date[day]
         open_v = _finite_float(row.get("open"))
         high_v = _finite_float(row.get("high"))
         low_v = _finite_float(row.get("low"))
         close_v = _finite_float(row.get("close"))
-        pre_close_v = _finite_float(row.get("pre_close"))
-        if pre_close_v is None or pre_close_v <= 0:
-            pre_close_v = prev_close_val
-        vol_v = _finite_float(row.get("vol") if "vol" in row else row.get("volume"))
-        amt_v = _finite_float(row.get("amount"))
-        raw_pct = _finite_float(row.get("pct_change"))
+        explicit_pre = _finite_positive(row.get("pre_close"))
+        if explicit_pre is None and trade_date is not None and day == trade_date:
+            explicit_pre = _finite_positive(trade_date_pre_close)
+
+        qfq_open_v: float | None = None
+        qfq_high_v: float | None = None
+        qfq_low_v: float | None = None
+        qfq_close_v: float | None = None
+        adj_factor: float | None = None
+        qrow = qfq_by_date.get(day)
+        if qrow is not None:
+            qo = _finite_positive(qrow.get("open"))
+            qh = _finite_positive(qrow.get("high"))
+            ql = _finite_positive(qrow.get("low"))
+            qc = _finite_positive(qrow.get("close"))
+            if qc is not None:
+                qfq_open_v = qo
+                qfq_high_v = qh
+                qfq_low_v = ql
+                qfq_close_v = qc
+                if close_v is not None and close_v > 0:
+                    adj_factor = qc / close_v
+
+        raw_entries.append({
+            "day": day,
+            "open": open_v,
+            "high": high_v,
+            "low": low_v,
+            "close": close_v,
+            "explicit_pre_close": explicit_pre,
+            "vol": _finite_float(row.get("vol") if "vol" in row else row.get("volume")),
+            "amount": _finite_float(row.get("amount")),
+            "pct_change": _finite_float(row.get("pct_change")),
+            "qfq_open": qfq_open_v,
+            "qfq_high": qfq_high_v,
+            "qfq_low": qfq_low_v,
+            "qfq_close": qfq_close_v,
+            "adj_factor": adj_factor,
+        })
+
+    bars: list[StockDailyBar] = []
+    prev_close_val: float | None = None
+    prev_adj_factor: float | None = None
+    for entry in raw_entries:
+        pre_close_v = entry["explicit_pre_close"]
+        curr_factor = entry["adj_factor"]
+        if pre_close_v is None and prev_close_val is not None:
+            # Recover exact exchange ex-rights reference pre_close when QFQ adj_factor shifts
+            if (
+                curr_factor is not None
+                and prev_adj_factor is not None
+                and curr_factor > 0
+                and prev_adj_factor > 0
+                and abs(prev_adj_factor / curr_factor - 1.0) > 1e-4
+            ):
+                pre_close_v = round(prev_close_val * (prev_adj_factor / curr_factor), 2)
+            else:
+                pre_close_v = prev_close_val
+
         bar = enrich_stock_bar(
             StockDailyBar(
                 stock_code=stock_code,
-                trade_date=day,
-                open=open_v,
-                high=high_v,
-                low=low_v,
-                close=close_v,
+                trade_date=entry["day"],
+                open=entry["open"],
+                high=entry["high"],
+                low=entry["low"],
+                close=entry["close"],
                 pre_close=pre_close_v,
-                volume=vol_v,
-                amount=amt_v,
-                pct_change=raw_pct,
+                volume=entry["vol"],
+                amount=entry["amount"],
+                pct_change=entry["pct_change"],
                 stock_name=stock_name,
                 market=market,
+                qfq_open=entry["qfq_open"],
+                qfq_high=entry["qfq_high"],
+                qfq_low=entry["qfq_low"],
+                qfq_close=entry["qfq_close"],
+                adj_factor=curr_factor,
             )
         )
         bars.append(bar)
-        if close_v is not None and close_v > 0:
-            prev_close_val = close_v
+        if entry["close"] is not None and entry["close"] > 0:
+            prev_close_val = entry["close"]
+            if curr_factor is not None and curr_factor > 0:
+                prev_adj_factor = curr_factor
     return bars
 
 
@@ -174,6 +265,241 @@ def _adjust_none_arg() -> Any:
         return "none"
 
 
+def _adjust_qfq_arg() -> Any:
+    try:
+        from easy_tdx import Adjust
+
+        return Adjust.QFQ
+    except ImportError:
+        return "qfq"
+
+
+def _is_connection_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    cls_names = {cls.__name__.lower() for cls in type(exc).__mro__}
+    if any("connection" in name or "timeout" in name for name in cls_names):
+        return True
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in ("disconnect", "connection", "broken pipe", "reset by peer", "timed out", "closed")
+    )
+
+
+def _close_client_quietly(client: Any) -> None:
+    for method in ("close", "disconnect"):
+        fn = getattr(client, method, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+
+
+class _ClientHolder:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        owns_client: bool,
+        client_factory: Callable[[], Any],
+    ) -> None:
+        self.client = client
+        self.owns_client = owns_client
+        self.client_factory = client_factory
+        self.retries_triggered = 0
+        self.reconnects_triggered = 0
+
+    def reconnect(self) -> None:
+        _close_client_quietly(self.client)
+        self.client = self.client_factory()
+        self.reconnects_triggered += 1
+
+
+def _call_tdx_with_retry(
+    holder: _ClientHolder,
+    method_name: str,
+    *args: Any,
+    retries: int = 3,
+    backoff_base: float = 0.25,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    **kwargs: Any,
+) -> Any:
+    attempts = max(1, int(retries))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            method = getattr(holder.client, method_name)
+            return method(*args, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            holder.retries_triggered += 1
+            if holder.owns_client and _is_connection_error(exc):
+                try:
+                    holder.reconnect()
+                except Exception:
+                    pass
+            if backoff_base > 0:
+                sleep_fn(backoff_base * (2 ** (attempt - 1)))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _fetch_market_pre_close(
+    holder: _ClientHolder,
+    *,
+    retries: int,
+    backoff_base: float,
+    sleep_fn: Callable[[float], None],
+) -> dict[str, float]:
+    """Fetch full A-share quote pre_close in one ~1.6s batch for exact ex-rights detection."""
+    if not callable(getattr(holder.client, "get_stock_quotes_list", None)):
+        return {}
+    try:
+        try:
+            from easy_tdx.mac.enums import Category
+
+            category_arg: Any = Category.A
+        except ImportError:
+            category_arg = "A"
+        table = _call_tdx_with_retry(
+            holder,
+            "get_stock_quotes_list",
+            category_arg,
+            count=6500,
+            retries=retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
+        result: dict[str, float] = {}
+        for row in _records_from_table(table):
+            raw_code = row.get("code") or row.get("stock_code")
+            if raw_code is None:
+                continue
+            code = str(raw_code).strip()
+            pre_val = _finite_positive(row.get("pre_close"))
+            if code and pre_val is not None:
+                result[code] = pre_val
+        return result
+    except Exception:
+        return {}
+
+
+def _detect_incremental_ex_rights(
+    inc_records: Sequence[Mapping[str, Any]],
+    inc_bars: Sequence[StockDailyBar],
+    *,
+    watermark_date: date,
+    watermark_raw_close: float,
+    trade_date: date,
+    quote_pre_close: float | None,
+    stock_code: str,
+    stock_name: str | None,
+    market: int,
+    price_diff_threshold: float,
+) -> bool:
+    """Detect whether an ex-rights/ex-dividend event occurred in (watermark_date, trade_date]."""
+    explicit_pre_by_day: dict[date, float] = {}
+    for row in inc_records:
+        day = _parse_bar_date(row)
+        if day is None:
+            continue
+        pre_val = _finite_positive(row.get("pre_close"))
+        if pre_val is not None:
+            explicit_pre_by_day[day] = pre_val
+    if quote_pre_close is not None and trade_date not in explicit_pre_by_day:
+        explicit_pre_by_day[trade_date] = quote_pre_close
+
+    limit_ratio = infer_price_limit_ratio(stock_code, stock_name=stock_name, market=market)
+    prev_raw_close = watermark_raw_close
+    for bar in sorted(inc_bars, key=lambda b: b.trade_date):
+        if bar.trade_date <= watermark_date:
+            continue
+        explicit_pre = explicit_pre_by_day.get(bar.trade_date)
+        if explicit_pre is not None:
+            if abs(explicit_pre - prev_raw_close) >= price_diff_threshold:
+                return True
+        elif not bar.is_suspended and bar.close is not None and bar.close > 0:
+            # Safety net when pre_close is unavailable: drop exceeding limit-down + 2% buffer
+            if bar.close < prev_raw_close * (1.0 - limit_ratio - 0.02):
+                return True
+        if bar.close is not None and bar.close > 0:
+            prev_raw_close = bar.close
+    return False
+
+
+def _stock_bar_to_db_row(
+    source: str,
+    bar: StockDailyBar,
+    fetched_at: datetime,
+) -> dict[str, Any]:
+    return {
+        "source": source,
+        "stock_code": bar.stock_code,
+        "trade_date": bar.trade_date,
+        "stock_name": bar.stock_name,
+        "market": bar.market,
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "pre_close": bar.pre_close,
+        "pct_change": bar.pct_change,
+        "volume": bar.volume,
+        "amount": bar.amount,
+        "is_st": bar.is_st,
+        "is_suspended": bar.is_suspended,
+        "is_limit_up": bar.is_limit_up,
+        "is_limit_down": bar.is_limit_down,
+        "list_date": bar.list_date,
+        "fetched_at": fetched_at,
+        "available_at": fetched_at,
+        "status": "final",
+        "qfq_open": bar.qfq_open,
+        "qfq_high": bar.qfq_high,
+        "qfq_low": bar.qfq_low,
+        "qfq_close": bar.qfq_close,
+        "adj_factor": bar.adj_factor,
+    }
+
+
+def _stamp_unit_qfq(bar: StockDailyBar) -> StockDailyBar:
+    """For non-ex-rights incremental bars anchored at latest price, QFQ equals raw OHLC."""
+    return replace(
+        bar,
+        qfq_open=bar.qfq_open if bar.qfq_open is not None else bar.open,
+        qfq_high=bar.qfq_high if bar.qfq_high is not None else bar.high,
+        qfq_low=bar.qfq_low if bar.qfq_low is not None else bar.low,
+        qfq_close=bar.qfq_close if bar.qfq_close is not None else bar.close,
+        adj_factor=bar.adj_factor if bar.adj_factor is not None else (1.0 if bar.close else None),
+    )
+
+
+def _load_prior_bars_for_breadth(
+    repo: Any,
+    source: str,
+    calendar: Sequence[date],
+    trade_date: date,
+    stock_codes: Sequence[str],
+) -> dict[str, list[StockDailyBar]]:
+    if not stock_codes or not hasattr(repo, "stock_daily_history"):
+        return {}
+    end_idx = calendar.index(trade_date)
+    prior_days = list(calendar[max(0, end_idx - 25):end_idx])
+    if not prior_days:
+        return {}
+    frame = repo.stock_daily_history(source, prior_days, stock_codes=stock_codes)
+    if frame is None or frame.empty:
+        return {}
+    from ..cli import _df_to_stock_bars
+
+    return _df_to_stock_bars(frame)
+
+
 def sync_members_and_stocks(
     repo: Any,
     *,
@@ -191,11 +517,18 @@ def sync_members_and_stocks(
     max_sectors: int | None = None,
     config: Config | None = None,
     skip_validation: bool = False,
+    full_refresh: bool = False,
+    retries: int | None = None,
+    retry_backoff: float | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Capture daily PIT sector members (GN/HY), constituent stock bars, and sector breadth.
 
     Enforces post-close confirmation (16:00 Asia/Shanghai) unless
     allow_intraday_probe=True is explicitly requested.
+    Uses DuckDB watermarks for incremental stock sync with overlap & ex-rights guards,
+    storing both raw (NONE) prices for exact price-limit detection and forward-adjusted
+    (QFQ) prices for continuous MA20/RS/pullback calculations.
     """
     started_at = _shanghai(now)
     if not allow_intraday_probe and not is_final_date(trade_date, started_at):
@@ -206,8 +539,13 @@ def sync_members_and_stocks(
     if trade_date not in calendar:
         raise ValueError(f"{trade_date.isoformat()} 不在给定交易日历中")
 
+    cfg = config or Config()
+    eff_retries = cfg.tdx_request_retries if retries is None else max(1, int(retries))
+    eff_backoff = cfg.tdx_retry_backoff if retry_backoff is None else max(0.0, float(retry_backoff))
+
     owns_client = client is None
     active_client = client if client is not None else client_factory()
+    holder = _ClientHolder(active_client, owns_client=owns_client, client_factory=client_factory)
     if raw_snapshot_dir is not None:
         raw_snapshot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -221,12 +559,17 @@ def sync_members_and_stocks(
         "stocks_requested": 0,
         "stocks_succeeded": 0,
         "stocks_failed": 0,
+        "stocks_incremental": 0,
+        "stocks_full_refreshed": 0,
+        "stocks_ex_rights_refreshed": 0,
+        "stocks_overlap_fallback": 0,
+        "retries_triggered": 0,
+        "reconnects_triggered": 0,
         "stock_bars_written": 0,
         "breadth_rows_written": 0,
         "failures": [],
     }
 
-    cfg = config or Config()
     members_by_type_sector: dict[str, dict[str, list[str]]] = {}
     pending_member_rows_by_type: dict[str, list[dict[str, Any]]] = {}
     unique_stocks: dict[str, tuple[str | None, int]] = {}
@@ -236,7 +579,15 @@ def sync_members_and_stocks(
             if sector_type not in SECTOR_TYPE_TO_BOARD:
                 raise ValueError(f"unsupported sector_type: {sector_type}")
             board_label = SECTOR_TYPE_TO_BOARD[sector_type]
-            catalog_df = active_client.get_board_list(_board_type_arg(board_label), count=catalog_count)
+            catalog_df = _call_tdx_with_retry(
+                holder,
+                "get_board_list",
+                _board_type_arg(board_label),
+                count=catalog_count,
+                retries=eff_retries,
+                backoff_base=eff_backoff,
+                sleep_fn=sleep_fn,
+            )
             catalog_records = _records_from_table(catalog_df)
             if raw_snapshot_dir is not None:
                 (raw_snapshot_dir / f"catalog_{board_label}.json").write_text(
@@ -254,7 +605,14 @@ def sync_members_and_stocks(
                 if not sector_id:
                     continue
                 try:
-                    raw_members = active_client.get_board_members(sector_id)
+                    raw_members = _call_tdx_with_retry(
+                        holder,
+                        "get_board_members",
+                        sector_id,
+                        retries=eff_retries,
+                        backoff_base=eff_backoff,
+                        sleep_fn=sleep_fn,
+                    )
                     normalized = _normalize_member_records(_records_from_table(raw_members))
                     observed_at = _shanghai(now)
                     sector_members_map[sector_id] = [m["stock_code"] for m in normalized]
@@ -301,62 +659,180 @@ def sync_members_and_stocks(
             }
             summary["failures"].extend(sector_failures)
 
+        # Query DuckDB sync watermarks once for incremental stock sync
+        watermarks: dict[str, dict[str, Any]] = {}
+        if not full_refresh and hasattr(repo, "stock_sync_watermarks"):
+            watermarks = repo.stock_sync_watermarks(source, before_date=trade_date)
+
+        # On current trading day's post-close sync, grab exact exchange pre_close in ~1.6s
+        market_pre_close: dict[str, float] = {}
+        if trade_date == started_at.date():
+            market_pre_close = _fetch_market_pre_close(
+                holder,
+                retries=eff_retries,
+                backoff_base=eff_backoff,
+                sleep_fn=sleep_fn,
+            )
+
         stock_bars_by_code: dict[str, list[StockDailyBar]] = {}
         stock_rows_to_store: list[dict[str, Any]] = []
+        incremental_codes: list[str] = []
         summary["stocks_requested"] = len(unique_stocks)
         period_arg = _period_daily_arg()
-        adjust_arg = _adjust_none_arg()
+        none_arg = _adjust_none_arg()
+        qfq_arg = _adjust_qfq_arg()
 
         for stock_code in sorted(unique_stocks):
             stock_name, market = unique_stocks[stock_code]
+            quote_pre = market_pre_close.get(stock_code)
+            wm = watermarks.get(stock_code)
+            can_incremental = False
+            gap_days = 0
+            if not full_refresh and wm is not None:
+                wm_date = wm["max_trade_date"]
+                wm_raw_close = wm.get("last_raw_close")
+                gap_days = sum(1 for d in calendar if wm_date < d <= trade_date)
+                if (
+                    wm.get("bar_count", 0) >= cfg.stock_incremental_min_bars
+                    and wm_raw_close is not None
+                    and wm_raw_close > 0
+                    and 1 <= gap_days
+                    and (gap_days + 2) < bars
+                ):
+                    can_incremental = True
+
             try:
-                kline = active_client.get_stock_kline(
+                if can_incremental:
+                    assert wm is not None
+                    wm_date = wm["max_trade_date"]
+                    wm_raw_close = float(wm["last_raw_close"])
+                    inc_count = gap_days + 2
+                    inc_raw = _call_tdx_with_retry(
+                        holder,
+                        "get_stock_kline",
+                        market,
+                        stock_code,
+                        period=period_arg,
+                        count=inc_count,
+                        adjust=none_arg,
+                        retries=eff_retries,
+                        backoff_base=eff_backoff,
+                        sleep_fn=sleep_fn,
+                    )
+                    inc_records = _records_from_table(inc_raw)
+                    inc_bars = _normalize_stock_kline(
+                        stock_code,
+                        stock_name,
+                        market,
+                        inc_records,
+                        max_date=trade_date,
+                        trade_date_pre_close=quote_pre,
+                        trade_date=trade_date,
+                    )
+                    overlap_bar = next((b for b in inc_bars if b.trade_date == wm_date), None)
+                    overlap_ok = (
+                        overlap_bar is not None
+                        and overlap_bar.close is not None
+                        and overlap_bar.close > 0
+                        and abs(overlap_bar.close - wm_raw_close) / wm_raw_close <= cfg.stock_overlap_tolerance
+                    )
+                    ref_prev_close = (
+                        float(overlap_bar.close)
+                        if (overlap_bar is not None and overlap_bar.close is not None and overlap_bar.close > 0)
+                        else wm_raw_close
+                    )
+                    ex_rights = _detect_incremental_ex_rights(
+                        inc_records,
+                        inc_bars,
+                        watermark_date=wm_date,
+                        watermark_raw_close=ref_prev_close,
+                        trade_date=trade_date,
+                        quote_pre_close=quote_pre,
+                        stock_code=stock_code,
+                        stock_name=stock_name,
+                        market=market,
+                        price_diff_threshold=cfg.stock_ex_rights_price_diff,
+                    )
+                    if overlap_ok and not ex_rights:
+                        fetched_at = _shanghai(now)
+                        new_bars = [
+                            _stamp_unit_qfq(b) for b in inc_bars if b.trade_date > wm_date
+                        ]
+                        stock_bars_by_code[stock_code] = new_bars
+                        incremental_codes.append(stock_code)
+                        summary["stocks_succeeded"] += 1
+                        summary["stocks_incremental"] += 1
+                        for bar in new_bars:
+                            stock_rows_to_store.append(_stock_bar_to_db_row(source, bar, fetched_at))
+                        continue
+                    if not overlap_ok:
+                        summary["stocks_overlap_fallback"] += 1
+                    if ex_rights:
+                        summary["stocks_ex_rights_refreshed"] += 1
+
+                # Cold start, full refresh, or incremental fallback (overlap drift / ex-rights)
+                raw_kline = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_kline",
                     market,
                     stock_code,
                     period=period_arg,
                     count=bars,
-                    adjust=adjust_arg,
+                    adjust=none_arg,
+                    retries=eff_retries,
+                    backoff_base=eff_backoff,
+                    sleep_fn=sleep_fn,
+                )
+                qfq_kline = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_kline",
+                    market,
+                    stock_code,
+                    period=period_arg,
+                    count=bars,
+                    adjust=qfq_arg,
+                    retries=eff_retries,
+                    backoff_base=eff_backoff,
+                    sleep_fn=sleep_fn,
                 )
                 normalized_bars = _normalize_stock_kline(
                     stock_code,
                     stock_name,
                     market,
-                    _records_from_table(kline),
+                    _records_from_table(raw_kline),
                     max_date=trade_date,
+                    qfq_records=_records_from_table(qfq_kline),
+                    trade_date_pre_close=quote_pre,
+                    trade_date=trade_date,
                 )
                 fetched_at = _shanghai(now)
                 stock_bars_by_code[stock_code] = normalized_bars
                 summary["stocks_succeeded"] += 1
+                summary["stocks_full_refreshed"] += 1
                 for bar in normalized_bars:
-                    stock_rows_to_store.append({
-                        "source": source,
-                        "stock_code": bar.stock_code,
-                        "trade_date": bar.trade_date,
-                        "stock_name": bar.stock_name,
-                        "market": bar.market,
-                        "open": bar.open,
-                        "high": bar.high,
-                        "low": bar.low,
-                        "close": bar.close,
-                        "pre_close": bar.pre_close,
-                        "pct_change": bar.pct_change,
-                        "volume": bar.volume,
-                        "amount": bar.amount,
-                        "is_st": bar.is_st,
-                        "is_suspended": bar.is_suspended,
-                        "is_limit_up": bar.is_limit_up,
-                        "is_limit_down": bar.is_limit_down,
-                        "list_date": bar.list_date,
-                        "fetched_at": fetched_at,
-                        "available_at": fetched_at,
-                        "status": "final",
-                    })
+                    stock_rows_to_store.append(_stock_bar_to_db_row(source, bar, fetched_at))
             except Exception as exc:
                 summary["stocks_failed"] += 1
                 summary["failures"].append({
                     "stock_code": stock_code,
                     "error": f"{type(exc).__name__}: {exc}",
                 })
+
+        # Merge prior DB bars in memory for incremental stocks so breadth MA20/avg5 has full window
+        if incremental_codes:
+            prior_bars_map = _load_prior_bars_for_breadth(
+                repo, source, calendar, trade_date, incremental_codes
+            )
+            for code in incremental_codes:
+                by_day: dict[date, StockDailyBar] = {
+                    b.trade_date: b for b in prior_bars_map.get(code, ())
+                }
+                for b in stock_bars_by_code.get(code, ()):
+                    by_day[b.trade_date] = b
+                stock_bars_by_code[code] = [by_day[d] for d in sorted(by_day)]
+
+        summary["retries_triggered"] = holder.retries_triggered
+        summary["reconnects_triggered"] = holder.reconnects_triggered
 
         breadth_available = _shanghai(now)
         breadth_by_type: dict[str, list[SectorBreadth]] = {}
@@ -414,8 +890,8 @@ def sync_members_and_stocks(
             breadth_total += repo.upsert_sector_breadth(rows)
         summary["breadth_rows_written"] = breadth_total
     finally:
-        if owns_client and hasattr(active_client, "close"):
-            active_client.close()
+        if owns_client:
+            _close_client_quietly(holder.client)
         summary["finished_at"] = _shanghai(now).isoformat()
 
     return summary

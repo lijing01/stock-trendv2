@@ -44,6 +44,7 @@ def main(argv=None):
             p.add_argument('--raw-dir', type=Path, help='可选；保存当日点时成分股原始 JSON 快照目录')
             p.add_argument('--max-sectors', type=int, help='可选；仅调试用，限制每类采集板块数量')
             p.add_argument('--allow-intraday-probe', action='store_true', help='仅调试用，允许 16:00 前探测采集')
+            p.add_argument('--full-refresh', action='store_true', help='跳过增量模式，强制全窗口重拉所有成分股日线与前复权序列')
         if command == 'benchmark-sync':
             p.add_argument('--code', default='000300', help='宽基指数代码（默认 000300 沪深300）')
             p.add_argument('--market', type=int, choices=[0, 1], default=1, help='市场代码（1=上交所，0=深交所；000300 用 1）')
@@ -351,6 +352,7 @@ def _run_members_sync(repo, args):
             raw_snapshot_dir=args.raw_dir,
             allow_intraday_probe=args.allow_intraday_probe,
             max_sectors=args.max_sectors,
+            full_refresh=getattr(args, 'full_refresh', False),
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
@@ -424,6 +426,11 @@ def _df_to_stock_bars(frame):
             is_limit_up=_optional_bool(row.is_limit_up),
             is_limit_down=_optional_bool(row.is_limit_down),
             list_date=list_dt,
+            qfq_open=_optional_float(getattr(row, 'qfq_open', None)),
+            qfq_high=_optional_float(getattr(row, 'qfq_high', None)),
+            qfq_low=_optional_float(getattr(row, 'qfq_low', None)),
+            qfq_close=_optional_float(getattr(row, 'qfq_close', None)),
+            adj_factor=_optional_float(getattr(row, 'adj_factor', None)),
         )
         mapping.setdefault(str(row.stock_code), []).append(bar)
     return mapping

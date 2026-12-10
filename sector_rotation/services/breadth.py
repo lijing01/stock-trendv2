@@ -29,6 +29,27 @@ class StockDailyBar:
     is_limit_up: bool | None = None
     is_limit_down: bool | None = None
     list_date: date | None = None
+    qfq_open: float | None = None
+    qfq_high: float | None = None
+    qfq_low: float | None = None
+    qfq_close: float | None = None
+    adj_factor: float | None = None
+
+    @property
+    def eff_open(self) -> float | None:
+        return self.qfq_open if self.qfq_open is not None else self.open
+
+    @property
+    def eff_high(self) -> float | None:
+        return self.qfq_high if self.qfq_high is not None else self.high
+
+    @property
+    def eff_low(self) -> float | None:
+        return self.qfq_low if self.qfq_low is not None else self.low
+
+    @property
+    def eff_close(self) -> float | None:
+        return self.qfq_close if self.qfq_close is not None else self.close
 
 
 @dataclass(frozen=True)
@@ -195,7 +216,7 @@ def _moving_average_close(bars_by_date: Mapping[date, StockDailyBar], days: Sequ
         bar = bars_by_date.get(day)
         if bar is None:
             return None
-        close_val = _finite_positive(bar.close)
+        close_val = _finite_positive(bar.eff_close)
         if close_val is None:
             return None
         closes.append(close_val)
@@ -308,9 +329,10 @@ def compute_sector_breadth(
 
             ma20 = _moving_average_close(by_day, days, 20, end_offset=0)
             prev_ma20 = _moving_average_close(by_day, days, 20, end_offset=1)
-            if ma20 is not None and prev_ma20 is not None:
+            eff_close_val = _finite_positive(today_bar.eff_close)
+            if ma20 is not None and prev_ma20 is not None and eff_close_val is not None:
                 ma20_known += 1
-                if close_val > ma20 and ma20 > prev_ma20:
+                if eff_close_val > ma20 and ma20 > prev_ma20:
                     ma20_up_count += 1
 
         valid_count = len(valid_pcts)
