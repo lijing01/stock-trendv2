@@ -325,6 +325,11 @@ class SectorRepository:
                 fetched_at,
                 available_at,
                 row.get('status', 'final'),
+                row.get('qfq_open'),
+                row.get('qfq_high'),
+                row.get('qfq_low'),
+                row.get('qfq_close'),
+                row.get('adj_factor'),
             ])
         if not values:
             return 0
@@ -341,8 +346,9 @@ class SectorRepository:
                    (source, stock_code, trade_date, stock_name, market,
                     open, high, low, close, pre_close, pct_change, volume,
                     amount, is_st, is_suspended, is_limit_up, is_limit_down,
-                    list_date, fetched_at, available_at, status)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    list_date, fetched_at, available_at, status,
+                    qfq_open, qfq_high, qfq_low, qfq_close, adj_factor)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 values,
             )
             self.db.execute('COMMIT')
@@ -350,6 +356,42 @@ class SectorRepository:
             self.db.execute('ROLLBACK')
             raise
         return len(values)
+
+    def stock_sync_watermarks(self, source, *, before_date, as_of=None):
+        """Return per-stock watermark before before_date for incremental K-line sync."""
+        cols = self._table_columns('stock_daily')
+        if not cols:
+            return {}
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        has_qfq = 'qfq_close' in cols
+        qfq_count_expr = 'COUNT(qfq_close)' if has_qfq else '0'
+        qfq_last_expr = 'arg_max(qfq_close, trade_date)' if has_qfq else 'NULL'
+        rows = self.db.execute(
+            f'''SELECT stock_code,
+                  MAX(trade_date) AS max_trade_date,
+                  COUNT(CASE WHEN close IS NOT NULL AND close > 0 THEN 1 END) AS bar_count,
+                  {qfq_count_expr} AS qfq_bar_count,
+                  arg_max(close, trade_date) AS last_raw_close,
+                  {qfq_last_expr} AS last_qfq_close
+                FROM stock_daily
+                WHERE source=? AND status='final' AND trade_date < ?
+                  AND (? IS NULL OR (available_at IS NOT NULL AND available_at<=?))
+                GROUP BY stock_code''',
+            [source, before_date, cutoff, cutoff],
+        ).fetchall()
+        watermarks = {}
+        for code, max_dt, bar_cnt, qfq_cnt, last_raw, last_qfq in rows:
+            if max_dt is None:
+                continue
+            day = max_dt.date() if hasattr(max_dt, 'date') else max_dt
+            watermarks[str(code)] = {
+                'max_trade_date': day,
+                'bar_count': int(bar_cnt or 0),
+                'qfq_bar_count': int(qfq_cnt or 0),
+                'last_raw_close': float(last_raw) if last_raw is not None else None,
+                'last_qfq_close': float(last_qfq) if last_qfq is not None else None,
+            }
+        return watermarks
 
     def stock_daily_history(self, source, dates, *, stock_codes=None, as_of=None):
         """Load final stock daily bars for exact requested dates honoring as_of."""

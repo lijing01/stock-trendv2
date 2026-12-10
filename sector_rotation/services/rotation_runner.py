@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import tempfile
 from typing import Any, Callable, Iterable, Mapping
@@ -260,6 +262,119 @@ def _publish_bundle(files: list[tuple[Path, bytes]]) -> None:
 
 def _publish_pair(output: Path, html: bytes, metadata_path: Path, metadata: bytes) -> None:
     _publish_bundle([(output, html), (metadata_path, metadata)])
+
+
+_BATCH_STAMP_RE = re.compile(r"tdx-report-(\d{8})(?:-(\d{6}))?")
+
+
+def _inspect_raw_batch_dir(batch_dir: Path) -> tuple[date, datetime, bool] | None:
+    """Return (batch_date, sort_dt, is_close) for a tdx-report-* batch directory."""
+    summary_path = batch_dir / "summary.json"
+    if summary_path.is_file():
+        summary = _read_metadata(summary_path)
+        if summary:
+            finished = _parse_finished_at(summary)
+            if finished is not None:
+                is_close = (
+                    finished.time().replace(tzinfo=None) >= FINAL_TIME
+                    or batch_dir.name.endswith("-close")
+                )
+                return finished.date(), finished, is_close
+
+    match = _BATCH_STAMP_RE.match(batch_dir.name)
+    if not match:
+        return None
+    day_str, time_str = match.group(1), match.group(2)
+    try:
+        batch_date = date(int(day_str[:4]), int(day_str[4:6]), int(day_str[6:8]))
+    except ValueError:
+        return None
+    if time_str:
+        dt = datetime(
+            batch_date.year, batch_date.month, batch_date.day,
+            int(time_str[:2]), int(time_str[2:4]), int(time_str[4:6]),
+            tzinfo=SHANGHAI,
+        )
+        is_close = dt.time().replace(tzinfo=None) >= FINAL_TIME or batch_dir.name.endswith("-close")
+    else:
+        is_close = batch_dir.name.endswith("-close")
+        dt = datetime(
+            batch_date.year, batch_date.month, batch_date.day,
+            16 if is_close else 15, 0, 0,
+            tzinfo=SHANGHAI,
+        )
+    return batch_date, dt, is_close
+
+
+def cleanup_old_raw_batches(
+    data_root: Path,
+    *,
+    protected_dirs: Iterable[Path] = (),
+    retain_intraday: int = 3,
+    retain_close_days: int = 7,
+) -> list[str]:
+    """Remove expired tdx-report-* directories while strictly preserving active references."""
+    if not data_root.is_dir():
+        return []
+    protected_resolved: set[Path] = set()
+    for p in protected_dirs:
+        if p is None:
+            continue
+        try:
+            resolved = Path(p).resolve()
+            protected_resolved.add(resolved)
+            # Protect parent if a 'raw' subdirectory was passed
+            if resolved.name == "raw":
+                protected_resolved.add(resolved.parent)
+        except OSError:
+            continue
+
+    intraday_items: list[tuple[datetime, Path]] = []
+    close_by_date: dict[date, list[tuple[datetime, Path]]] = {}
+    for candidate in data_root.glob("tdx-report-*"):
+        if not candidate.is_dir():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in protected_resolved:
+            continue
+        meta = _inspect_raw_batch_dir(candidate)
+        if meta is None:
+            continue
+        batch_date, sort_dt, is_close = meta
+        if is_close:
+            close_by_date.setdefault(batch_date, []).append((sort_dt, candidate))
+        else:
+            intraday_items.append((sort_dt, candidate))
+
+    to_delete: list[Path] = []
+    keep_intraday = max(0, int(retain_intraday))
+    intraday_items.sort(key=lambda item: item[0], reverse=True)
+    for _, path in intraday_items[keep_intraday:]:
+        to_delete.append(path)
+
+    keep_close_days = max(0, int(retain_close_days))
+    ordered_close_dates = sorted(close_by_date, reverse=True)
+    kept_dates = set(ordered_close_dates[:keep_close_days])
+    for batch_date, entries in close_by_date.items():
+        entries.sort(key=lambda item: item[0], reverse=True)
+        if batch_date in kept_dates:
+            for _, path in entries[1:]:
+                to_delete.append(path)
+        else:
+            for _, path in entries:
+                to_delete.append(path)
+
+    removed: list[str] = []
+    for path in to_delete:
+        try:
+            shutil.rmtree(path)
+            removed.append(path.name)
+        except OSError:
+            continue
+    return sorted(removed)
 
 
 def _build_hotspots(
@@ -676,6 +791,9 @@ def run(
                     "pit_status": sync_res.get("pit_status", "pit_exact"),
                     "stocks_succeeded": sync_res.get("stocks_succeeded"),
                     "stocks_failed": sync_res.get("stocks_failed", 0),
+                    "stocks_incremental": sync_res.get("stocks_incremental", 0),
+                    "stocks_full_refreshed": sync_res.get("stocks_full_refreshed", 0),
+                    "stocks_ex_rights_refreshed": sync_res.get("stocks_ex_rights_refreshed", 0),
                     "breadth_rows_written": sync_res.get("breadth_rows_written"),
                     "raw_dir": str(resolved_members_dir),
                 }
@@ -684,7 +802,16 @@ def run(
             from sector_rotation.benchmarks.tdx_p0_probe import probe
 
             probe_fn = probe
-        summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
+        if decision.report_status == "intraday" and prev_close_raw_dir is not None:
+            summary = probe_fn(
+                probe_dir,
+                ("HY", "GN"),
+                bars=65,
+                base_raw_dir=prev_close_raw_dir,
+                incremental_bars=2,
+            )
+        else:
+            summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
         validate_probe_summary(summary)
         hotspots = _build_hotspots(
             probe_dir / "raw",
@@ -820,6 +947,27 @@ def run(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
         _publish_bundle(publish_files)
+
+        cleaned_dirs: list[str] = []
+        try:
+            protected: list[Path] = [probe_dir]
+            if prev_close_raw_dir is not None:
+                protected.append(prev_close_raw_dir)
+            for ref_file in (resolved_close_hotspots, resolved_hotspots_output):
+                ref_payload = _read_metadata(ref_file)
+                if ref_payload:
+                    raw_ref = (ref_payload.get("input_batch") or {}).get("raw_dir")
+                    if raw_ref:
+                        protected.append(Path(raw_ref))
+            cleaned_dirs = cleanup_old_raw_batches(
+                data_root,
+                protected_dirs=protected,
+                retain_intraday=cfg.raw_retain_intraday_batches,
+                retain_close_days=cfg.raw_retain_close_days,
+            )
+        except Exception:
+            cleaned_dirs = []
+
         result: dict[str, Any] = {
             "action": "generated",
             "message": decision.message,
@@ -829,6 +977,8 @@ def run(
             "validation_path": str(validation_path),
             "data_validation": data_validation["summary"],
         }
+        if cleaned_dirs:
+            result["cleaned_raw_dirs"] = cleaned_dirs
         if benchmark_sync_info is not None:
             result["benchmark_sync"] = benchmark_sync_info
         if members_sync_info is not None:

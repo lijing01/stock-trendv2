@@ -68,6 +68,14 @@ class Config:
     validation_max_spread_close: float = float(os.getenv('VALIDATION_MAX_SPREAD_CLOSE', '0.03'))
     validation_max_spread_intraday: float = float(os.getenv('VALIDATION_MAX_SPREAD_INTRADAY', '0.04'))
     validation_min_live_quote_coverage: float = float(os.getenv('VALIDATION_MIN_LIVE_QUOTE_COVERAGE', '0.90'))
+    # K-line incremental sync, retry resilience & raw retention (kline-update-optimization.md)
+    tdx_request_retries: int = int(os.getenv('TDX_REQUEST_RETRIES', '3'))
+    tdx_retry_backoff: float = float(os.getenv('TDX_RETRY_BACKOFF', '0.25'))
+    stock_incremental_min_bars: int = int(os.getenv('STOCK_INCREMENTAL_MIN_BARS', '65'))
+    stock_overlap_tolerance: float = float(os.getenv('STOCK_OVERLAP_TOLERANCE', '1e-4'))
+    stock_ex_rights_price_diff: float = float(os.getenv('STOCK_EX_RIGHTS_PRICE_DIFF', '0.01'))
+    raw_retain_intraday_batches: int = int(os.getenv('RAW_RETAIN_INTRADAY_BATCHES', '3'))
+    raw_retain_close_days: int = int(os.getenv('RAW_RETAIN_CLOSE_DAYS', '7'))
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)

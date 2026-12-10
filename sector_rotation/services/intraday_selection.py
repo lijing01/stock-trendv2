@@ -257,12 +257,43 @@ def merge_intraday_stock_bars(
         market = _infer_market(code, row.get("market") if row.get("market") is not None else hist_market)
 
         close_v = _finite_pos(row.get("close"))
-        pre_close_v = _finite_pos(row.get("pre_close")) or _finite_pos(hist_close)
+        quote_pre_close = _finite_pos(row.get("pre_close"))
+        hist_close_pos = _finite_pos(hist_close)
+        pre_close_v = quote_pre_close or hist_close_pos
         open_v = _finite_pos(row.get("open"))
         high_v = _finite_pos(row.get("high"))
         low_v = _finite_pos(row.get("low"))
         vol_v = _finite(row.get("vol") if "vol" in row else row.get("volume"))
         raw_amt = _finite(row.get("amount"))
+
+        # If today is an ex-rights day (exchange pre_close differs from T-1 raw close),
+        # rescale historical QFQ OHLC in memory so MA20/RS/pullback remain continuous.
+        if (
+            code in merged
+            and quote_pre_close is not None
+            and hist_close_pos is not None
+            and abs(quote_pre_close - hist_close_pos) >= 0.01
+        ):
+            scale = quote_pre_close / hist_close_pos
+            if math.isfinite(scale) and scale > 0:
+                scaled_prior: list[StockDailyBar] = []
+                for prev_bar in merged[code]:
+                    eo = _finite_pos(prev_bar.eff_open)
+                    eh = _finite_pos(prev_bar.eff_high)
+                    el = _finite_pos(prev_bar.eff_low)
+                    ec = _finite_pos(prev_bar.eff_close)
+                    prev_factor = _finite_pos(prev_bar.adj_factor) or 1.0
+                    scaled_prior.append(
+                        replace(
+                            prev_bar,
+                            qfq_open=eo * scale if eo is not None else prev_bar.qfq_open,
+                            qfq_high=eh * scale if eh is not None else prev_bar.qfq_high,
+                            qfq_low=el * scale if el is not None else prev_bar.qfq_low,
+                            qfq_close=ec * scale if ec is not None else prev_bar.qfq_close,
+                            adj_factor=prev_factor * scale,
+                        )
+                    )
+                merged[code] = scaled_prior
 
         suspended = (
             close_v is None
@@ -277,6 +308,7 @@ def merge_intraday_stock_bars(
         if raw_amt is not None and raw_amt >= 0:
             raw_amounts[code] = raw_amt
 
+        eff_close_today = None if suspended else close_v
         live_bar = enrich_stock_bar(
             StockDailyBar(
                 stock_code=code,
@@ -284,7 +316,7 @@ def merge_intraday_stock_bars(
                 open=open_v,
                 high=high_v,
                 low=low_v,
-                close=None if suspended else close_v,
+                close=eff_close_today,
                 pre_close=pre_close_v,
                 volume=vol_v,
                 amount=projected_amt,
@@ -293,6 +325,11 @@ def merge_intraday_stock_bars(
                 market=market,
                 is_suspended=suspended,
                 list_date=hist_list_date,
+                qfq_open=open_v,
+                qfq_high=high_v,
+                qfq_low=low_v,
+                qfq_close=eff_close_today,
+                adj_factor=1.0,
             )
         )
         if hist_list_date is not None and live_bar.list_date is None:
