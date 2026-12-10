@@ -83,16 +83,19 @@ def main(argv=None):
         parser.error('日期范围或 days 无效')
     if args.command == 'snapshot' and args.interval < 1:
         parser.error('interval 必须为正数')
+    cfg = Config()
     provider = None
     if args.command in ('sync', 'snapshot'):
         from .providers import UnsupportedCapability, get_provider
         try:
+            req_interval = cfg.tdx_request_interval if args.source == 'tdx' else cfg.interval
+            req_retries = cfg.tdx_request_retries if args.source == 'tdx' else cfg.retries
             provider = get_provider(
-                args.source, interval=Config().interval, retries=Config().retries
+                args.source, interval=req_interval, retries=req_retries
             )
         except UnsupportedCapability as exc:
             raise SystemExit(str(exc)) from exc
-    cfg = Config(); cfg.prepare()
+    cfg.prepare()
     if args.command in ('rank', 'heat', 'select') and not Path(cfg.db_path).exists():
         raise SystemExit('数据库不存在，请先同步数据')
     repo = SectorRepository(cfg.db_path, read_only=args.command in ('rank', 'select'))
@@ -145,7 +148,10 @@ def main(argv=None):
                         raise SystemExit(1)
                     break
                 time.sleep(args.interval)
-    finally: repo.close()
+    finally:
+        if provider is not None and hasattr(provider, 'close'):
+            provider.close()
+        repo.close()
 
 
 def _csv_rows(path):

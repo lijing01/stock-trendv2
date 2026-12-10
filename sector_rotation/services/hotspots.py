@@ -797,8 +797,11 @@ def _build_group_lifecycle(
     return lifecycles, daily_scores
 
 
-def _load_summary_timestamps(raw_dir: Path, summary: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
-    if summary is None:
+def _load_summary_timestamps(
+    raw_dir: Path | None,
+    summary: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    if summary is None and raw_dir is not None:
         candidate = raw_dir.parent / "summary.json"
         if candidate.is_file():
             try:
@@ -816,7 +819,7 @@ def _load_summary_timestamps(raw_dir: Path, summary: Mapping[str, Any] | None) -
 
 
 def build_hotspot_report(
-    raw_dir: Path,
+    raw_dir: Path | None,
     trading_days: Sequence[date],
     *,
     as_of: date,
@@ -832,6 +835,13 @@ def build_hotspot_report(
     same_source_check: dict[str, Any] | None = None,
     is_point_in_time_catalog: bool = False,
     source: str = "tdx",
+    preloaded_series: tuple[
+        list[date],
+        dict[str, dict[str, str]],
+        dict[str, list[SectorSeries]],
+        str,
+    ] | None = None,
+    storage_note: str | None = None,
 ) -> dict[str, Any]:
     """Build reproducible closing hotspot candidate board, lifecycle history, and machine-readable JSON."""
     if report_status not in {"close", "intraday"}:
@@ -882,7 +892,11 @@ def build_hotspot_report(
         else:
             breadth_error = f"广度文件不存在: {breadth_path}"
 
-    if close_as_of is not None:
+    if preloaded_series is not None:
+        calendar, catalogs, series_by_type, catalog_fingerprint = preloaded_series
+    elif close_as_of is not None:
+        if raw_dir is None:
+            raise ValueError("未提供 raw_dir 且未传入 preloaded_series")
         calendar, catalogs, series_by_type, catalog_fingerprint = load_tdx_probe_series(
             raw_dir,
             sorted_cal,
@@ -892,7 +906,11 @@ def build_hotspot_report(
         )
     else:
         calendar = []
-        catalogs = {kind: _load_catalog(raw_dir, kind) for kind in TYPE_LABELS}
+        catalogs = (
+            {kind: _load_catalog(raw_dir, kind) for kind in TYPE_LABELS}
+            if raw_dir is not None
+            else {kind: {} for kind in TYPE_LABELS}
+        )
         series_by_type = {kind: [] for kind in TYPE_LABELS}
         catalog_fingerprint = compute_catalog_fingerprint(catalogs)
 
@@ -1260,8 +1278,13 @@ def build_hotspot_report(
         },
         "parameters": cfg.hotspot_parameters(),
         "input_batch": {
-            "raw_dir": str(raw_dir),
-            "batch_name": raw_dir.parent.name if raw_dir.name == "raw" else raw_dir.name,
+            "raw_dir": str(raw_dir) if raw_dir is not None else None,
+            "storage_source": storage_note or (str(raw_dir) if raw_dir is not None else "duckdb"),
+            "batch_name": (
+                (raw_dir.parent.name if raw_dir.name == "raw" else raw_dir.name)
+                if raw_dir is not None
+                else (storage_note or "duckdb")
+            ),
             "collection_started_at": started_at,
             "collection_finished_at": finished_at,
             "known_at": effective_known_at.isoformat() if effective_known_at else None,
@@ -1269,8 +1292,12 @@ def build_hotspot_report(
         "intraday_isolation": {
             "isolated": report_status == "intraday",
             "preserved_close_trade_date": close_as_of.isoformat() if close_as_of else None,
-            "preserved_close_batch": str(raw_dir),
-            "intraday_batch": str(raw_dir) if report_status == "intraday" else None,
+            "preserved_close_batch": str(raw_dir) if raw_dir is not None else (storage_note or "duckdb"),
+            "intraday_batch": (
+                (str(raw_dir) if raw_dir is not None else (storage_note or "duckdb+intraday"))
+                if report_status == "intraday"
+                else None
+            ),
             "note": (
                 f"盘中仅更新五日盘中榜，已隔离 {intraday_date_str} 盘中未收盘数据，"
                 f"收盘候选榜与阶段历史保持 {close_as_of.isoformat() if close_as_of else '无'} 收盘口径。"
@@ -1288,15 +1315,22 @@ def preserve_close_hotspots_for_intraday(
     preserved_close_payload: Mapping[str, Any],
     *,
     intraday_date: date,
-    intraday_raw_dir: Path,
+    intraday_raw_dir: Path | None = None,
     intraday_summary: Mapping[str, Any] | None = None,
     same_source_check: dict[str, Any] | None = None,
+    intraday_batch_label: str | None = None,
 ) -> dict[str, Any]:
     """Keep latest close batch's candidate board and lifecycle history untouched during intraday."""
     payload = deepcopy(dict(preserved_close_payload))
     started_at, finished_at = _load_summary_timestamps(intraday_raw_dir, intraday_summary)
     close_trade_date = payload.get("trade_date")
-    close_batch = (payload.get("input_batch") or {}).get("raw_dir")
+    input_batch = payload.get("input_batch") or {}
+    close_batch = input_batch.get("raw_dir") or input_batch.get("storage_source") or "duckdb"
+    intraday_batch_str = (
+        str(intraday_raw_dir)
+        if intraday_raw_dir is not None
+        else (intraday_batch_label or "duckdb+intraday_overlay")
+    )
     payload["report_status"] = "intraday"
     payload["intraday_date"] = intraday_date.isoformat()
     payload["intraday_isolation"] = {
@@ -1304,7 +1338,7 @@ def preserve_close_hotspots_for_intraday(
         "preserved_from_close_cache": True,
         "preserved_close_trade_date": close_trade_date,
         "preserved_close_batch": close_batch,
-        "intraday_batch": str(intraday_raw_dir),
+        "intraday_batch": intraday_batch_str,
         "intraday_collection_started_at": started_at,
         "intraday_collection_finished_at": finished_at,
         "note": (

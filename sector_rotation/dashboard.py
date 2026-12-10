@@ -67,8 +67,8 @@ def main() -> None:
 
     if not DB_PATH.exists():
         st.info(
-            f"尚无本地 TDX 正式数据（数据库：{DB_PATH}）。"
-            "正式同步仍受 P0 稳定 ID、单位和收盘语义验证限制。"
+            f"尚无本地 TDX 数据（数据库：{DB_PATH}）。"
+            "请先运行 `python -m sector_rotation.services.rotation_runner` 或 `python -m sector_rotation.cli sync`。"
         )
         return
 

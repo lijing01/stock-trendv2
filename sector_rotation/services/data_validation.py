@@ -174,22 +174,22 @@ def validate_members_sync_result(
     }
 
 
-def validate_catalog_drift(
-    current_raw_dir: Path,
-    prev_close_raw_dir: Path | None = None,
+def validate_catalog_drift_from_maps(
+    curr_maps: Mapping[str, Mapping[str, str] | None],
+    prev_maps: Mapping[str, Mapping[str, str] | None] | None = None,
     *,
     config: Config | None = None,
     enforce_min_floor: bool = True,
 ) -> dict[str, Any]:
-    """Check sector catalog safety floors and single-day drift vs previous close catalog."""
+    """Check sector catalog safety floors and single-day drift from in-memory catalog maps."""
     cfg = config or Config()
     warnings: list[str] = []
     errors: list[str] = []
     status = "pass"
 
-    curr_maps: dict[str, dict[str, str]] = {}
+    normalized_curr: dict[str, dict[str, str]] = {}
     for type_name in TYPE_LABELS:
-        loaded = _load_catalog_map(current_raw_dir, type_name)
+        loaded = curr_maps.get(type_name)
         if loaded is None:
             if not enforce_min_floor:
                 return {
@@ -203,22 +203,23 @@ def validate_catalog_drift(
                 }
             status = _merge_status(status, "block")
             errors.append(f"当前批次缺少 {TYPE_LABELS[type_name]} 目录文件 catalog_{type_name}.json")
-            curr_maps[type_name] = {}
+            normalized_curr[type_name] = {}
         else:
-            curr_maps[type_name] = loaded
+            normalized_curr[type_name] = {str(k): str(v) for k, v in loaded.items()}
 
     floors = {"GN": cfg.validation_min_gn_catalog, "HY": cfg.validation_min_hy_catalog}
     per_type: dict[str, dict[str, Any]] = {}
 
     for type_name, label in TYPE_LABELS.items():
-        curr = curr_maps[type_name]
+        curr = normalized_curr[type_name]
         curr_count = len(curr)
         floor = floors[type_name]
         if enforce_min_floor and curr_count < floor:
             status = _merge_status(status, "block")
             errors.append(f"{label}目录数量 {curr_count} 低于安全下限 {floor}")
 
-        prev = _load_catalog_map(prev_close_raw_dir, type_name) if prev_close_raw_dir is not None else None
+        prev_raw = prev_maps.get(type_name) if prev_maps is not None else None
+        prev = {str(k): str(v) for k, v in prev_raw.items()} if prev_raw is not None else None
         if prev is not None and len(prev) > 0:
             prev_codes = set(prev)
             curr_codes = set(curr)
@@ -267,8 +268,8 @@ def validate_catalog_drift(
                 "renamed": [],
             }
 
-    gn_count = len(curr_maps["GN"])
-    hy_count = len(curr_maps["HY"])
+    gn_count = len(normalized_curr["GN"])
+    hy_count = len(normalized_curr["HY"])
     return {
         "name": "catalog_drift",
         "label": "板块目录一致性",
@@ -283,6 +284,28 @@ def validate_catalog_drift(
         "warnings": warnings,
         "errors": errors,
     }
+
+
+def validate_catalog_drift(
+    current_raw_dir: Path,
+    prev_close_raw_dir: Path | None = None,
+    *,
+    config: Config | None = None,
+    enforce_min_floor: bool = True,
+) -> dict[str, Any]:
+    """Check sector catalog safety floors and single-day drift vs previous close catalog."""
+    curr_maps = {type_name: _load_catalog_map(current_raw_dir, type_name) for type_name in TYPE_LABELS}
+    prev_maps = (
+        {type_name: _load_catalog_map(prev_close_raw_dir, type_name) for type_name in TYPE_LABELS}
+        if prev_close_raw_dir is not None
+        else None
+    )
+    return validate_catalog_drift_from_maps(
+        curr_maps,
+        prev_maps,
+        config=config,
+        enforce_min_floor=enforce_min_floor,
+    )
 
 
 def _sector_day_return(series: SectorSeries, as_of: date) -> float | None:

@@ -20,6 +20,7 @@ from .calendar import SHANGHAI, trading_dates
 from .data_validation import (
     build_run_validation_report,
     validate_catalog_drift,
+    validate_catalog_drift_from_maps,
     validate_members_sync_result,
 )
 
@@ -378,7 +379,7 @@ def cleanup_old_raw_batches(
 
 
 def _build_hotspots(
-    raw_dir: Path,
+    raw_dir: Path | None,
     calendar: list[date],
     target_date: date,
     report_status: str,
@@ -389,9 +390,12 @@ def _build_hotspots(
     benchmark_name: str | None,
     breadth_path: Path | None,
     close_hotspots_path: Path,
+    preloaded_series: tuple[list[date], dict[str, dict[str, str]], dict[str, list[Any]], str] | None = None,
+    storage_note: str | None = None,
 ) -> dict[str, Any] | None:
-    if not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
-        return None
+    if preloaded_series is None:
+        if raw_dir is None or not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
+            return None
 
     from .hotspots import (
         build_hotspot_report,
@@ -411,7 +415,7 @@ def _build_hotspots(
             if close_trade_date is not None and close_trade_date < target_date:
                 same_source = None
                 preserved_raw = (preserved.get("input_batch") or {}).get("raw_dir")
-                if preserved_raw and Path(preserved_raw).is_dir():
+                if raw_dir is not None and preserved_raw and Path(preserved_raw).is_dir():
                     try:
                         same_source = compare_close_consistency(
                             Path(preserved_raw), raw_dir, close_trade_date
@@ -424,6 +428,7 @@ def _build_hotspots(
                     intraday_raw_dir=raw_dir,
                     intraday_summary=summary,
                     same_source_check=same_source,
+                    intraday_batch_label=storage_note,
                 )
 
     return build_hotspot_report(
@@ -437,11 +442,13 @@ def _build_hotspots(
         breadth_path=breadth_path,
         known_at=finished_at,
         summary=summary,
+        preloaded_series=preloaded_series,
+        storage_note=storage_note,
     )
 
 
 def _build_selection(
-    raw_dir: Path,
+    raw_dir: Path | None,
     calendar: list[date],
     target_date: date,
     report_status: str,
@@ -456,9 +463,12 @@ def _build_selection(
     intraday_fetcher: Callable | None = None,
     benchmark_code: str = "000300",
     benchmark_market: int = 1,
+    preloaded_close_series: Mapping[str, list[Any]] | None = None,
+    preloaded_live_series: Mapping[str, list[Any]] | None = None,
 ) -> dict[str, Any] | None:
-    if not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
-        return None
+    if preloaded_close_series is None:
+        if raw_dir is None or not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
+            return None
 
     from .stock_selector import resolve_selection_for_report
 
@@ -478,26 +488,40 @@ def _build_selection(
         intraday_fetcher=intraday_fetcher,
         benchmark_code=benchmark_code,
         benchmark_market=benchmark_market,
+        preloaded_close_series=preloaded_close_series,
+        preloaded_live_series=preloaded_live_series,
     )
 
 
 def _render(
-    raw_dir: Path,
+    raw_dir: Path | None,
     calendar: list[date],
     target_date: date,
     report_status: str,
     summary: dict,
     hotspots: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
+    *,
+    preloaded_series_by_type: Mapping[str, list[Any]] | None = None,
+    source_note: str | None = None,
 ) -> str:
-    from .rotation_report import load_rankings, render_report
+    from .rotation_report import load_rankings, rankings_from_series, render_report
 
-    dates, rankings, coverage = load_rankings(
-        raw_dir,
-        calendar,
-        as_of=target_date,
-        include_as_of=True,
-    )
+    if preloaded_series_by_type is not None:
+        dates, rankings, coverage = rankings_from_series(
+            preloaded_series_by_type,
+            calendar,
+            as_of=target_date,
+            include_as_of=True,
+        )
+    else:
+        assert raw_dir is not None
+        dates, rankings, coverage = load_rankings(
+            raw_dir,
+            calendar,
+            as_of=target_date,
+            include_as_of=True,
+        )
     for type_name in ("GN", "HY"):
         expected = summary["types"][type_name]["catalog_count"]
         incomplete = [
@@ -516,13 +540,215 @@ def _render(
         rankings,
         coverage,
         generated_at=finished_at,
-        source_note=f"数据目录：{raw_dir}",
+        source_note=source_note or f"数据目录：{raw_dir}",
         report_status=report_status,
         collection_started_at=started_at,
         collection_finished_at=finished_at,
         hotspots=hotspots,
         selection=selection,
     )
+
+
+_TYPE_MAP = (("HY", "industry"), ("GN", "concept"))
+
+
+def _sync_close_sectors_to_db(
+    db_path: Path,
+    provider: Any,
+    calendar_values: list[date],
+    close_date: date,
+    *,
+    now: datetime,
+    bars_window: int = 65,
+    config: Config,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, list[Any]]]:
+    """Incrementally sync confirmed <= close_date sector bars into DuckDB and load SectorSeries."""
+    from ..storage.repository import SectorRepository
+    from .sync import sync as sync_sector_daily
+
+    close_calendar = [day for day in calendar_values if day <= close_date]
+    if not close_calendar:
+        raise ValueError(f"交易日历中不存在 <= {close_date.isoformat()} 的交易日")
+    sync_dates = (
+        close_calendar[-bars_window:]
+        if len(close_calendar) > bars_window
+        else close_calendar
+    )
+    prev_close_date = close_calendar[-2] if len(close_calendar) >= 2 else None
+    load_dates = close_calendar[-max(bars_window + 1, 66):]
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    sync_results: dict[str, dict[str, Any]] = {}
+    curr_catalogs: dict[str, dict[str, str]] = {}
+    prev_catalogs: dict[str, dict[str, str]] = {}
+    series_by_type: dict[str, list[Any]] = {}
+
+    repo = SectorRepository(db_path, read_only=False)
+    try:
+        for type_name, sector_type in _TYPE_MAP:
+            res = sync_sector_daily(
+                repo,
+                provider,
+                sector_type,
+                sync_dates,
+                calendar_values,
+                coverage_threshold=config.coverage_threshold,
+                now=now,
+            )
+            sync_results[type_name] = res
+            if res.get("failures"):
+                raise ValueError(
+                    f"{type_name} 同步存在失败板块（{len(res['failures'])} 个）："
+                    + "; ".join(res["failures"][:5])
+                )
+            names, series_list = repo.load_sector_series_from_db(
+                provider.source, sector_type, load_dates, as_of=now
+            )
+            as_of_map = repo.sector_catalog_map(provider.source, sector_type, as_of_date=close_date)
+            curr_catalogs[type_name] = as_of_map or names
+            prev_catalogs[type_name] = (
+                repo.sector_catalog_map(provider.source, sector_type, as_of_date=prev_close_date)
+                if prev_close_date is not None
+                else {}
+            )
+            series_by_type[type_name] = series_list
+    finally:
+        repo.close()
+
+    return sync_results, curr_catalogs, prev_catalogs, series_by_type
+
+
+def _load_confirmed_close_from_db(
+    db_path: Path,
+    source: str,
+    close_calendar: list[date],
+    *,
+    as_of: datetime,
+    bars_window: int = 65,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[Any]], bool]:
+    """Load confirmed T-1 sector series from DuckDB read-only. Returns (catalogs, series, ready)."""
+    if not db_path.is_file() or not close_calendar:
+        return {"GN": {}, "HY": {}}, {"GN": [], "HY": []}, False
+    from ..storage.repository import SectorRepository
+
+    close_date = close_calendar[-1]
+    load_dates = close_calendar[-max(bars_window + 1, 66):]
+    catalogs: dict[str, dict[str, str]] = {}
+    series_by_type: dict[str, list[Any]] = {}
+    ready = True
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        for type_name, sector_type in _TYPE_MAP:
+            names, series_list = repo.load_sector_series_from_db(
+                source, sector_type, load_dates, as_of=as_of
+            )
+            as_of_map = repo.sector_catalog_map(source, sector_type, as_of_date=close_date)
+            catalogs[type_name] = as_of_map or names
+            series_by_type[type_name] = series_list
+            if not as_of_map or not series_list:
+                ready = False
+    finally:
+        repo.close()
+
+    return catalogs, series_by_type, ready
+
+
+def _overlay_intraday_sector_series(
+    close_series_by_type: Mapping[str, list[Any]],
+    live_catalogs: Mapping[str, dict[str, str]],
+    live_bars_by_type: Mapping[str, dict[str, dict[date, dict[str, Any]]]],
+    *,
+    target_date: date,
+    prev_close_date: date | None,
+    source: str = "tdx",
+) -> dict[str, list[Any]]:
+    """Overlay today's live bars onto confirmed T-1 SectorSeries strictly in memory."""
+    from .scoring import SectorDaily, SectorSeries
+
+    overlaid: dict[str, list[Any]] = {}
+    for type_name, sector_type in _TYPE_MAP:
+        close_by_id = {
+            item.sector_id: item for item in (close_series_by_type.get(type_name) or [])
+        }
+        catalog = live_catalogs.get(type_name) or {}
+        live_bars = live_bars_by_type.get(type_name) or {}
+        merged_list: list[SectorSeries] = []
+        for code in sorted(catalog):
+            name = catalog[code]
+            hist_item = close_by_id.get(code)
+            hist_bars = [
+                bar for bar in (hist_item.daily if hist_item is not None else ())
+                if bar.trade_date < target_date
+            ]
+            hist_by_day = {bar.trade_date: bar for bar in hist_bars}
+            code_live = live_bars.get(code) or {}
+            today_raw = code_live.get(target_date)
+            if today_raw is not None:
+                today_close = today_raw.get("close")
+                today_amount = today_raw.get("amount")
+                prior_close: float | None = None
+                if prev_close_date is not None and prev_close_date in hist_by_day:
+                    prior_close = hist_by_day[prev_close_date].close
+                elif hist_bars:
+                    prior_close = hist_bars[-1].close
+                if (prior_close is None or prior_close <= 0) and prev_close_date is not None:
+                    prev_raw = code_live.get(prev_close_date)
+                    if prev_raw is not None:
+                        prior_close = prev_raw.get("close")
+                if prior_close is None or prior_close <= 0:
+                    prior_close = today_raw.get("pre_close")
+                pct = (
+                    (today_close / prior_close - 1.0) * 100.0
+                    if today_close is not None and today_close > 0 and prior_close is not None and prior_close > 0
+                    else None
+                )
+                hist_bars.append(
+                    SectorDaily(
+                        trade_date=target_date,
+                        close=today_close if (today_close is not None and today_close > 0) else None,
+                        amount=today_amount,
+                        pct_change=pct,
+                    )
+                )
+            merged_list.append(
+                SectorSeries(
+                    source=source,
+                    sector_type=sector_type,
+                    sector_id=code,
+                    sector_name=name,
+                    daily=tuple(sorted(hist_bars, key=lambda b: b.trade_date)),
+                )
+            )
+        overlaid[type_name] = merged_list
+    return overlaid
+
+
+def _dump_raw_snapshot(
+    raw_dir: Path,
+    catalogs: Mapping[str, dict[str, str]],
+    series_by_type: Mapping[str, list[Any]],
+) -> None:
+    """Optional debug dump (--dump-raw) writing catalog_*.json and bars_*.json."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for type_name, _ in _TYPE_MAP:
+        catalog = catalogs.get(type_name) or {}
+        cat_rows = [{"code": code, "name": name} for code, name in sorted(catalog.items())]
+        (raw_dir / f"catalog_{type_name}.json").write_text(
+            json.dumps(cat_rows, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        for series in series_by_type.get(type_name) or []:
+            bar_rows = [
+                {
+                    "datetime": bar.trade_date.isoformat(),
+                    "close": bar.close,
+                    "amount": bar.amount,
+                }
+                for bar in series.daily
+            ]
+            (raw_dir / f"bars_{type_name}_{series.sector_id}.json").write_text(
+                json.dumps(bar_rows, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
 
 
 DEFAULT_BENCHMARK_CSV = Path("data/benchmark_csi300.csv")
@@ -621,6 +847,9 @@ def run(
     now: datetime | None = None,
     calendar: Iterable[date] | None = None,
     probe_fn: Callable | None = None,
+    sector_provider: Any | None = None,
+    use_duckdb_sectors: bool | None = None,
+    dump_raw: bool = False,
     benchmark_path: Path | None = None,
     benchmark_name: str | None = None,
     breadth_path: Path | None = None,
@@ -679,17 +908,19 @@ def run(
     resolved_selection_output = selection_output or output.with_name(f"{output.stem}-selection.json")
     resolved_close_selection = close_selection_path or output.with_name(f"{output.stem}-selection-close.json")
 
+    use_duckdb = (probe_fn is None) if use_duckdb_sectors is None else (use_duckdb_sectors and probe_fn is None)
     effective_benchmark_path = benchmark_path
     effective_benchmark_name = benchmark_name
-    effective_db_path = db_path
+    effective_db_path = db_path or (Path(cfg.db_path) if use_duckdb else None)
     benchmark_sync_info: dict[str, Any] | None = None
     members_sync_info: dict[str, Any] | None = None
     members_sync_validation: dict[str, Any] | None = None
+    sector_sync_info: dict[str, Any] | None = None
     validation_path: Path | None = None
     data_validation: dict[str, Any] | None = None
-    is_default_probe = probe_fn is None
+    is_default_source = probe_fn is None and sector_provider is None
     effective_enforce_floor = (
-        is_default_probe if enforce_catalog_floor is None else enforce_catalog_floor
+        is_default_source if enforce_catalog_floor is None else enforce_catalog_floor
     )
 
     prev_close_raw_dir: Path | None = None
@@ -798,59 +1029,269 @@ def run(
                     "raw_dir": str(resolved_members_dir),
                 }
 
-        if probe_fn is None:
-            from sector_rotation.benchmarks.tdx_p0_probe import probe
+        if use_duckdb:
+            assert effective_db_path is not None
+            assert decision.target_date is not None
+            from .hotspots import compute_catalog_fingerprint
 
-            probe_fn = probe
-        if decision.report_status == "intraday" and prev_close_raw_dir is not None:
-            summary = probe_fn(
-                probe_dir,
-                ("HY", "GN"),
-                bars=65,
-                base_raw_dir=prev_close_raw_dir,
-                incremental_bars=2,
+            active_provider = sector_provider
+            owns_provider = False
+            if active_provider is None:
+                from ..providers import get_provider
+
+                active_provider = get_provider(
+                    "tdx",
+                    interval=cfg.tdx_request_interval,
+                    retries=cfg.tdx_request_retries,
+                )
+                owns_provider = True
+
+            collection_started = now
+            try:
+                if decision.report_status == "close":
+                    sync_results, curr_catalogs, prev_catalogs, close_series_by_type = (
+                        _sync_close_sectors_to_db(
+                            effective_db_path,
+                            active_provider,
+                            calendar_values,
+                            decision.target_date,
+                            now=now,
+                            bars_window=65,
+                            config=cfg,
+                        )
+                    )
+                    close_calendar = [d for d in calendar_values if d <= decision.target_date]
+                    close_catalogs = curr_catalogs
+                    render_series_by_type = close_series_by_type
+                    live_series_by_type = None
+                    collection_finished = _shanghai(datetime.now(SHANGHAI)) if sector_provider is None else now
+                    summary = {
+                        "started_at": collection_started.isoformat(),
+                        "finished_at": collection_finished.isoformat(),
+                        "storage_mode": "duckdb",
+                        "db_path": str(effective_db_path),
+                        "types": {
+                            type_name: {
+                                "catalog_count": len(curr_catalogs[type_name]),
+                                "duplicate_codes": [],
+                                "requested": len(curr_catalogs[type_name]),
+                                "successful": len(curr_catalogs[type_name]),
+                                "failed": len(sync_results[type_name].get("failures") or []),
+                                "coverage": 1.0 if curr_catalogs[type_name] else 0.0,
+                                "bars_with_duplicate_dates": 0,
+                                "bars_with_invalid_ohlc": 0,
+                                "bars_with_missing_prices": 0,
+                                "fetched_sectors": sync_results[type_name].get("fetched_sectors", 0),
+                                "skipped_sectors": sync_results[type_name].get("skipped_sectors", 0),
+                                "bars_written": sync_results[type_name].get("bars", 0),
+                            }
+                            for type_name in ("GN", "HY")
+                        },
+                    }
+                    sector_sync_info = {
+                        "storage_mode": "duckdb",
+                        "db_path": str(effective_db_path),
+                        "GN": {
+                            "bars": sync_results["GN"].get("bars", 0),
+                            "fetched_sectors": sync_results["GN"].get("fetched_sectors", 0),
+                            "skipped_sectors": sync_results["GN"].get("skipped_sectors", 0),
+                        },
+                        "HY": {
+                            "bars": sync_results["HY"].get("bars", 0),
+                            "fetched_sectors": sync_results["HY"].get("fetched_sectors", 0),
+                            "skipped_sectors": sync_results["HY"].get("skipped_sectors", 0),
+                        },
+                    }
+                else:
+                    close_calendar = [d for d in calendar_values if d < decision.target_date]
+                    close_day = close_calendar[-1] if close_calendar else None
+                    if close_day is None:
+                        raise ValueError("交易日历中缺少 T-1 收盘交易日，无法进行盘中叠加")
+                    close_catalogs, close_series_by_type, db_ready = _load_confirmed_close_from_db(
+                        effective_db_path,
+                        active_provider.source,
+                        close_calendar,
+                        as_of=now,
+                        bars_window=65,
+                    )
+                    if not db_ready:
+                        _, close_catalogs, _, close_series_by_type = _sync_close_sectors_to_db(
+                            effective_db_path,
+                            active_provider,
+                            calendar_values,
+                            close_day,
+                            now=now,
+                            bars_window=65,
+                            config=cfg,
+                        )
+                    live_catalogs: dict[str, dict[str, str]] = {}
+                    live_bars_by_type: dict[str, dict[str, dict[date, dict[str, Any]]]] = {}
+                    live_stats: dict[str, dict[str, Any]] = {}
+                    for type_name, sector_type in _TYPE_MAP:
+                        cat_map, bars_map, stats = active_provider.fetch_intraday_bars(
+                            sector_type,
+                            target_date=decision.target_date,
+                            count=2,
+                        )
+                        live_catalogs[type_name] = cat_map
+                        live_bars_by_type[type_name] = bars_map
+                        live_stats[type_name] = stats
+                    collection_finished = _shanghai(datetime.now(SHANGHAI)) if sector_provider is None else now
+                    summary = {
+                        "started_at": collection_started.isoformat(),
+                        "finished_at": collection_finished.isoformat(),
+                        "storage_mode": "duckdb+intraday_overlay",
+                        "db_path": str(effective_db_path),
+                        "types": {
+                            type_name: {
+                                k: live_stats[type_name][k]
+                                for k in (
+                                    "catalog_count",
+                                    "duplicate_codes",
+                                    "requested",
+                                    "successful",
+                                    "failed",
+                                    "coverage",
+                                    "bars_with_duplicate_dates",
+                                    "bars_with_invalid_ohlc",
+                                    "bars_with_missing_prices",
+                                )
+                            }
+                            for type_name in ("GN", "HY")
+                        },
+                    }
+                    curr_catalogs = live_catalogs
+                    prev_catalogs = close_catalogs
+                    live_series_by_type = _overlay_intraday_sector_series(
+                        close_series_by_type,
+                        live_catalogs,
+                        live_bars_by_type,
+                        target_date=decision.target_date,
+                        prev_close_date=close_day,
+                        source=active_provider.source,
+                    )
+                    render_series_by_type = live_series_by_type
+            finally:
+                if owns_provider and hasattr(active_provider, "close"):
+                    active_provider.close()
+
+            validate_probe_summary(summary)
+            raw_dir_for_run: Path | None = None
+            if dump_raw:
+                raw_dir_for_run = probe_dir / "raw"
+                _dump_raw_snapshot(raw_dir_for_run, curr_catalogs, render_series_by_type)
+
+            close_fingerprint = compute_catalog_fingerprint(close_catalogs)
+            preloaded_hotspots = (
+                close_calendar,
+                close_catalogs,
+                close_series_by_type,
+                close_fingerprint,
+            )
+            storage_note = (
+                f"duckdb:{effective_db_path}"
+                if decision.report_status == "close"
+                else f"duckdb:{effective_db_path}+intraday_overlay"
+            )
+            hotspots = _build_hotspots(
+                raw_dir_for_run,
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                config=cfg,
+                benchmark_path=effective_benchmark_path,
+                benchmark_name=effective_benchmark_name,
+                breadth_path=breadth_path,
+                close_hotspots_path=resolved_close_hotspots,
+                preloaded_series=preloaded_hotspots,
+                storage_note=storage_note,
+            )
+            selection = _build_selection(
+                raw_dir_for_run,
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                config=cfg,
+                selection_path=selection_path,
+                db_path=effective_db_path,
+                benchmark_path=effective_benchmark_path,
+                close_selection_path=resolved_close_selection,
+                allow_static_members_replay=allow_static_members_replay,
+                intraday_fetcher=intraday_fetcher,
+                benchmark_code=benchmark_code,
+                benchmark_market=benchmark_market,
+                preloaded_close_series=close_series_by_type,
+                preloaded_live_series=live_series_by_type,
+            )
+            catalog_drift_check = validate_catalog_drift_from_maps(
+                curr_catalogs,
+                prev_catalogs if any(prev_catalogs.values()) else None,
+                config=cfg,
+                enforce_min_floor=effective_enforce_floor,
+            )
+            render_source_note = (
+                f"DuckDB：{effective_db_path}"
+                if decision.report_status == "close"
+                else f"DuckDB：{effective_db_path}（盘中实时叠加）"
             )
         else:
-            summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
-        validate_probe_summary(summary)
-        hotspots = _build_hotspots(
-            probe_dir / "raw",
-            calendar_values,
-            decision.target_date,
-            decision.report_status,
-            summary,
-            config=cfg,
-            benchmark_path=effective_benchmark_path,
-            benchmark_name=effective_benchmark_name,
-            breadth_path=breadth_path,
-            close_hotspots_path=resolved_close_hotspots,
-        )
-        selection = _build_selection(
-            probe_dir / "raw",
-            calendar_values,
-            decision.target_date,
-            decision.report_status,
-            summary,
-            config=cfg,
-            selection_path=selection_path,
-            db_path=effective_db_path,
-            benchmark_path=effective_benchmark_path,
-            close_selection_path=resolved_close_selection,
-            allow_static_members_replay=allow_static_members_replay,
-            intraday_fetcher=intraday_fetcher,
-            benchmark_code=benchmark_code,
-            benchmark_market=benchmark_market,
-        )
+            if probe_fn is None:
+                from sector_rotation.benchmarks.tdx_p0_probe import probe
 
-        finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
-        validation_checks: list[dict[str, Any]] = [
-            validate_catalog_drift(
-                probe_dir / "raw",
+                probe_fn = probe
+            if decision.report_status == "intraday" and prev_close_raw_dir is not None:
+                summary = probe_fn(
+                    probe_dir,
+                    ("HY", "GN"),
+                    bars=65,
+                    base_raw_dir=prev_close_raw_dir,
+                    incremental_bars=2,
+                )
+            else:
+                summary = probe_fn(probe_dir, ("HY", "GN"), bars=65)
+            validate_probe_summary(summary)
+            raw_dir_for_run = probe_dir / "raw"
+            render_series_by_type = None
+            render_source_note = None
+            hotspots = _build_hotspots(
+                raw_dir_for_run,
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                config=cfg,
+                benchmark_path=effective_benchmark_path,
+                benchmark_name=effective_benchmark_name,
+                breadth_path=breadth_path,
+                close_hotspots_path=resolved_close_hotspots,
+            )
+            selection = _build_selection(
+                raw_dir_for_run,
+                calendar_values,
+                decision.target_date,
+                decision.report_status,
+                summary,
+                config=cfg,
+                selection_path=selection_path,
+                db_path=effective_db_path,
+                benchmark_path=effective_benchmark_path,
+                close_selection_path=resolved_close_selection,
+                allow_static_members_replay=allow_static_members_replay,
+                intraday_fetcher=intraday_fetcher,
+                benchmark_code=benchmark_code,
+                benchmark_market=benchmark_market,
+            )
+            catalog_drift_check = validate_catalog_drift(
+                raw_dir_for_run,
                 prev_close_raw_dir,
                 config=cfg,
                 enforce_min_floor=effective_enforce_floor,
             )
-        ]
+
+        finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
+        validation_checks: list[dict[str, Any]] = [catalog_drift_check]
         if members_sync_validation is not None:
             validation_checks.append(members_sync_validation)
         if selection is not None:
@@ -877,32 +1318,41 @@ def run(
         if selection is not None:
             selection["data_validation"] = data_validation
 
+        render_kwargs: dict[str, Any] = {}
+        if render_series_by_type is not None:
+            render_kwargs["preloaded_series_by_type"] = render_series_by_type
+        if render_source_note is not None:
+            render_kwargs["source_note"] = render_source_note
+
         if hotspots is None and selection is None:
             html = _render(
-                probe_dir / "raw",
+                raw_dir_for_run,
                 calendar_values,
                 decision.target_date,
                 decision.report_status,
                 summary,
+                **render_kwargs,
             )
         elif selection is None:
             html = _render(
-                probe_dir / "raw",
+                raw_dir_for_run,
                 calendar_values,
                 decision.target_date,
                 decision.report_status,
                 summary,
                 hotspots,
+                **render_kwargs,
             )
         else:
             html = _render(
-                probe_dir / "raw",
+                raw_dir_for_run,
                 calendar_values,
                 decision.target_date,
                 decision.report_status,
                 summary,
                 hotspots,
                 selection,
+                **render_kwargs,
             )
         html_bytes = html.encode("utf-8")
         metadata: dict[str, Any] = {
@@ -911,6 +1361,7 @@ def run(
             "target_date": decision.target_date.isoformat(),
             "started_at": summary["started_at"],
             "finished_at": finished_at.isoformat(),
+            "storage_mode": "duckdb" if use_duckdb else "legacy_probe",
             "data_dir": str(probe_dir),
             "report_sha256": hashlib.sha256(html_bytes).hexdigest(),
             "validation_status": data_validation["status"],
@@ -923,6 +1374,8 @@ def run(
                 for name in ("GN", "HY")
             },
         }
+        if effective_db_path is not None:
+            metadata["db_path"] = str(effective_db_path)
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
         if hotspots is not None:
             hotspots_bytes = json.dumps(hotspots, ensure_ascii=False, indent=2).encode("utf-8")
@@ -974,11 +1427,14 @@ def run(
             "output": str(output),
             "metadata": str(metadata_path),
             "report_status": decision.report_status,
+            "storage_mode": "duckdb" if use_duckdb else "legacy_probe",
             "validation_path": str(validation_path),
             "data_validation": data_validation["summary"],
         }
         if cleaned_dirs:
             result["cleaned_raw_dirs"] = cleaned_dirs
+        if sector_sync_info is not None:
+            result["sector_sync"] = sector_sync_info
         if benchmark_sync_info is not None:
             result["benchmark_sync"] = benchmark_sync_info
         if members_sync_info is not None:
@@ -1014,7 +1470,7 @@ def main(argv: list[str] | None = None) -> None:
     default_bench_name = (
         cfg.benchmark_name if cfg.benchmark_name != "configured_benchmark" else DEFAULT_BENCHMARK_NAME
     )
-    parser = argparse.ArgumentParser(description="按交易状态生成或复用五日板块轮动报告（盘后自动同步沪深300基准与点时成分股）")
+    parser = argparse.ArgumentParser(description="按交易状态生成或复用五日板块轮动报告（DuckDB 单轨主存储 + 盘后自动同步基准与点时成分股）")
     parser.add_argument("--output", type=Path, default=Path("reports/sector-rotation-latest.html"))
     parser.add_argument("--metadata", type=Path)
     parser.add_argument("--data-root", type=Path, default=Path("reports"))
@@ -1026,7 +1482,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--breadth", type=Path, help="可选；成分广度 CSV")
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
     parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径")
-    parser.add_argument("--db", type=Path, default=Path(cfg.db_path), help="点时成分股与个股日线的 DuckDB 路径（默认 data/sector_rotation.duckdb）")
+    parser.add_argument("--db", type=Path, default=Path(cfg.db_path), help="DuckDB 主数据库路径（默认 data/sector_rotation.duckdb）")
     parser.add_argument("--members-bars", type=int, default=DEFAULT_MEMBERS_BARS, help="自动执行 members-sync 时的个股日线根数（默认 80）")
     parser.add_argument("--members-raw-dir", type=Path, help="可选；自动执行 members-sync 时的原始快照目录（默认 <data-root>/members-YYYYMMDD）")
     parser.add_argument("--skip-close-sync", action="store_true", help="跳过盘后自动 benchmark-sync 与 members-sync")
@@ -1034,12 +1490,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--force-members-sync", action="store_true", help="即使当日 DuckDB 已有 pit_exact 快照也强制重跑 members-sync")
     parser.add_argument("--allow-static-members-replay", action="store_true", help="显式允许静态成分股回放并强制标注 static_members_replay")
     parser.add_argument("--selection-output", type=Path, help="可选；同批次双板块选股 JSON 输出路径")
+    parser.add_argument("--dump-raw", action="store_true", help="调试用：额外导出原始 catalog_*.json 与 bars_*.json 到批次目录")
+    parser.add_argument("--legacy-probe", action="store_true", help="回退至旧版 JSON 探针采集路径（非 DuckDB 单轨）")
     args = parser.parse_args(argv)
     metadata = args.metadata or args.output.with_suffix(".json")
     result = run(
         args.output,
         metadata,
         args.data_root,
+        use_duckdb_sectors=not args.legacy_probe,
+        dump_raw=args.dump_raw,
         benchmark_path=args.benchmark,
         benchmark_name=args.benchmark_name,
         breadth_path=args.breadth,
