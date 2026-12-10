@@ -5,20 +5,23 @@ Strictly non-mutating: never writes unconfirmed intraday bars into DuckDB or ben
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 import math
 from typing import Any, Callable, Mapping, Sequence
 
+from .benchmark_sync import CORE_INDICES
 from .breadth import StockDailyBar, enrich_stock_bar
 from .calendar import SHANGHAI
 from .members_sync import (
     _adjust_none_arg,
+    _capital_quote_fields,
     _default_tdx_client_factory,
     _infer_market,
     _period_daily_arg,
     _records_from_table,
     _shanghai,
+    summarize_market_capital_quotes,
 )
 from .scoring import BenchmarkDaily, SectorDaily, SectorSeries
 
@@ -53,6 +56,8 @@ class IntradayMarketSnapshot:
     stock_quotes: tuple[Mapping[str, Any], ...]
     benchmark_close: float | None
     benchmark_date: date | None = None
+    index_bars: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)
+    capital_summary: Mapping[str, Any] | None = None
 
 
 def _finite(value: Any) -> float | None:
@@ -112,25 +117,48 @@ def fetch_intraday_market_snapshot(
     now: datetime | None = None,
     client: Any = None,
     client_factory: Callable[[], Any] = _default_tdx_client_factory,
+    index_bars_count: int = 26,
 ) -> IntradayMarketSnapshot:
-    """Fetch full A-share live quotes (~1.6s) and live benchmark bar in a single TDX session."""
+    """Fetch full A-share live quotes (~1.6s), capital flow, and 5 core indices in one TDX session."""
     from easy_tdx.mac.enums import Category
 
     quote_time = _shanghai(now)
     owns_client = client is None
     active_client = client if client is not None else client_factory()
+    index_bars_map: dict[str, tuple[Mapping[str, Any], ...]] = {}
     try:
-        quotes_df = active_client.get_stock_quotes_list(Category.A, count=6500)
+        fields_arg = _capital_quote_fields()
+        try:
+            if fields_arg is not None:
+                quotes_df = active_client.get_stock_quotes_list(
+                    Category.A, count=6500, fields=fields_arg
+                )
+            else:
+                quotes_df = active_client.get_stock_quotes_list(Category.A, count=6500)
+        except TypeError:
+            quotes_df = active_client.get_stock_quotes_list(Category.A, count=6500)
         quote_records = tuple(_records_from_table(quotes_df))
 
-        bench_df = active_client.get_stock_kline(
-            benchmark_market,
-            benchmark_code,
-            period=_period_daily_arg(),
-            count=3,
-            adjust=_adjust_none_arg(),
-        )
-        bench_records = _records_from_table(bench_df)
+        period_arg = _period_daily_arg()
+        none_arg = _adjust_none_arg()
+        targets: list[tuple[int, str]] = [(m, c) for m, c, _ in CORE_INDICES]
+        if not any(c == benchmark_code for _, c in targets):
+            targets.append((benchmark_market, benchmark_code))
+
+        for idx_market, idx_code in targets:
+            try:
+                bar_df = active_client.get_stock_kline(
+                    idx_market,
+                    idx_code,
+                    period=period_arg,
+                    count=max(3, int(index_bars_count)),
+                    adjust=none_arg,
+                )
+                index_bars_map[idx_code] = tuple(_records_from_table(bar_df))
+            except Exception:
+                if idx_code == benchmark_code:
+                    raise
+        bench_records = list(index_bars_map.get(benchmark_code) or ())
     finally:
         if owns_client and hasattr(active_client, "disconnect"):
             try:
@@ -156,11 +184,14 @@ def fetch_intraday_market_snapshot(
             bench_close = val
             bench_day = day
 
+    capital_summary = summarize_market_capital_quotes(quote_records)
     return IntradayMarketSnapshot(
         quote_time=quote_time,
         stock_quotes=quote_records,
         benchmark_close=bench_close,
         benchmark_date=bench_day,
+        index_bars=index_bars_map,
+        capital_summary=capital_summary,
     )
 
 

@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select', 'regime'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -60,6 +60,15 @@ def main(argv=None):
             p.add_argument('--allow-static-members-replay', action='store_true', help='显式允许历史缺快照时使用静态成分股回放（强制标注 static_members_replay）')
             p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
             p.add_argument('--top', type=int, default=20)
+        if command == 'regime':
+            p.add_argument('--date', type=date.fromisoformat, default=datetime.now(SHANGHAI).date(), help='收盘交易日（YYYY-MM-DD）')
+            p.add_argument('--db', type=Path, help='可选；指定 DuckDB 数据库路径（默认使用 Config.db_path）')
+            p.add_argument('--calendar', type=Path, help='可选；含 trade_date 列的交易日 CSV，省略则使用在线交易日历')
+            p.add_argument('--known-at', type=datetime.fromisoformat, default=datetime.now(SHANGHAI), help='PIT 信息截止时间（含时区）')
+            p.add_argument('--zt-mode', choices=['tdx_v1', 'legacy'], help='涨停情绪公式口径（默认 tdx_v1）')
+            p.add_argument('--persist', action='store_true', help='将已收盘确认评分持久化写入 market_regime_daily')
+            p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
+            p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
     args = parser.parse_args(argv)
     if args.command == 'probe':
         from .providers.probe import probe
@@ -96,9 +105,11 @@ def main(argv=None):
         except UnsupportedCapability as exc:
             raise SystemExit(str(exc)) from exc
     cfg.prepare()
-    if args.command in ('rank', 'heat', 'select') and not Path(cfg.db_path).exists():
+    db_path = str(args.db) if getattr(args, 'db', None) is not None else cfg.db_path
+    if args.command in ('rank', 'heat', 'select', 'regime') and not Path(db_path).exists():
         raise SystemExit('数据库不存在，请先同步数据')
-    repo = SectorRepository(cfg.db_path, read_only=args.command in ('rank', 'select'))
+    read_only = args.command in ('rank', 'select') or (args.command == 'regime' and not getattr(args, 'persist', False))
+    repo = SectorRepository(db_path, read_only=read_only)
     try:
         if args.command == 'rank':
             if args.top < 1: parser.error('top 必须为正数')
@@ -111,6 +122,8 @@ def main(argv=None):
             _run_members_sync(repo, args)
         elif args.command == 'select':
             _run_select(repo, args, cfg, parser)
+        elif args.command == 'regime':
+            _run_regime(repo, args, cfg)
         elif args.command == 'sync':
             calendar = trading_dates()
             dates = selected_dates(calendar, args.end, args.days, args.start)
@@ -519,5 +532,39 @@ def _run_select(repo, args, cfg, parser):
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding='utf-8')
     print(text)
+
+
+def _run_regime(repo, args, cfg):
+    from .services.market_regime import build_close_market_regime
+
+    known_at = _aware_datetime(args.known_at, 'known-at')
+    calendar = _load_calendar_csv(args.calendar) if args.calendar else None
+    payload = build_close_market_regime(
+        repo,
+        args.date,
+        trading_days=calendar,
+        known_at=known_at,
+        config=cfg,
+        source=args.source,
+        zt_mode=args.zt_mode,
+        persist=bool(args.persist),
+    )
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding='utf-8')
+    if args.as_json:
+        print(text)
+        return
+    scores = payload['scores']
+    fb = payload['zt_feedback']
+    lines = [
+        f"日期: {payload['trade_date']}  模型: {payload['model_version']}  状态: {payload['data_status']} ({payload['research_status']})",
+        f"综合总分: {payload['total_score']:.1f}  分档: {payload['regime_label']}",
+        f"五维得分: 大盘趋势 {scores['index_trend']:.1f} | 全A成交额 {scores['volume']:.1f} | 赚钱效应 {scores['breadth']:.1f} | 涨停情绪 {scores['zt_emotion']:.1f} | 主力资金 {scores['capital'] if scores['capital'] is not None else '缺失(light_v1)'}",
+        f"昨涨停反馈: 样本 {fb['prev_zt_count']}(有效{fb['valid_count']}) | 中位数 {fb['median_pct']}% | 正收益 {round((fb['positive_ratio'] or 0) * 100, 1)}% | 晋级 {fb['promoted_count']} | 跌停 {fb['limit_down_count']}",
+        f"观察提示: {payload['advice']}",
+    ]
+    print('\n'.join(lines))
 
 if __name__ == '__main__': main()

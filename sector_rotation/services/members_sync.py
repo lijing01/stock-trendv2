@@ -349,16 +349,130 @@ def _call_tdx_with_retry(
     raise last_exc
 
 
-def _fetch_market_pre_close(
+def _capital_quote_fields() -> Any:
+    try:
+        from easy_tdx.codec.bitmap import FieldBit, PresetField
+
+        return (
+            PresetField.BASIC
+            + PresetField.VOLUME
+            + FieldBit.MAIN_NET_AMOUNT
+            + FieldBit.MAIN_BUY_NET_AMOUNT
+            + FieldBit.SERVER_UPDATE_DATE
+            + FieldBit.SERVER_UPDATE_TIME
+        )
+    except ImportError:
+        return None
+
+
+def _parse_server_update_date(value: Any) -> date | None:
+    if value in (None, "", 0):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip().split(".")[0]
+    if len(text) == 8 and text.isdigit():
+        try:
+            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        except ValueError:
+            return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _format_server_update_time(value: Any) -> str | None:
+    if value in (None, "", 0):
+        return None
+    text = str(value).strip().split(".")[0]
+    if ":" in text:
+        return text
+    if text.isdigit():
+        padded = text.zfill(6)
+        if len(padded) == 6:
+            return f"{padded[:2]}:{padded[2:4]}:{padded[4:6]}"
+    return text or None
+
+
+def summarize_market_capital_quotes(records: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate full-A main-force net inflow & server timestamps from TDX 0x122B quote records."""
+    if not records:
+        return None
+    seen: set[str] = set()
+    main_net_sum = 0.0
+    main_buy_sum = 0.0
+    amount_sum = 0.0
+    has_main_net_col = False
+    has_main_buy_col = False
+    non_zero_stocks = 0
+    date_counts: dict[date, int] = {}
+    max_time_str: str | None = None
+
+    for row in records:
+        raw_code = row.get("code") or row.get("stock_code")
+        if raw_code is None:
+            continue
+        code = str(raw_code).strip()
+        if not code or code.lower() == "nan" or code in seen:
+            continue
+        seen.add(code)
+
+        amt = _finite_float(row.get("amount"))
+        if amt is not None and amt > 0:
+            amount_sum += amt
+
+        if "main_net_amount" in row:
+            has_main_net_col = True
+            mn = _finite_float(row.get("main_net_amount"))
+            if mn is not None:
+                main_net_sum += mn
+                if abs(mn) > 0:
+                    non_zero_stocks += 1
+        if "main_buy_net_amount" in row:
+            has_main_buy_col = True
+            mb = _finite_float(row.get("main_buy_net_amount"))
+            if mb is not None:
+                main_buy_sum += mb
+
+        upd_day = _parse_server_update_date(row.get("server_update_date"))
+        if upd_day is not None:
+            date_counts[upd_day] = date_counts.get(upd_day, 0) + 1
+        upd_time = _format_server_update_time(row.get("server_update_time"))
+        if upd_time is not None and (max_time_str is None or upd_time > max_time_str):
+            max_time_str = upd_time
+
+    if not seen or not has_main_net_col:
+        return None
+    dominant_date = (
+        max(date_counts.items(), key=lambda item: (item[1], item[0]))[0]
+        if date_counts
+        else None
+    )
+    return {
+        "main_net_amount": main_net_sum,
+        "main_buy_net_amount": main_buy_sum if has_main_buy_col else None,
+        "total_amount": amount_sum,
+        "covered_stocks": len(seen),
+        "non_zero_stocks": non_zero_stocks,
+        "coverage_ratio": non_zero_stocks / len(seen) if seen else 0.0,
+        "server_update_date": dominant_date,
+        "server_update_time": max_time_str,
+    }
+
+
+def _fetch_market_quote_snapshot(
     holder: _ClientHolder,
     *,
     retries: int,
     backoff_base: float,
     sleep_fn: Callable[[float], None],
-) -> dict[str, float]:
-    """Fetch full A-share quote pre_close in one ~1.6s batch for exact ex-rights detection."""
+) -> tuple[dict[str, float], dict[str, Any] | None]:
+    """Fetch full A-share quote pre_close & capital flow in one ~1.6s batch."""
     if not callable(getattr(holder.client, "get_stock_quotes_list", None)):
-        return {}
+        return {}, None
     try:
         try:
             from easy_tdx.mac.enums import Category
@@ -366,17 +480,43 @@ def _fetch_market_pre_close(
             category_arg: Any = Category.A
         except ImportError:
             category_arg = "A"
-        table = _call_tdx_with_retry(
-            holder,
-            "get_stock_quotes_list",
-            category_arg,
-            count=6500,
-            retries=retries,
-            backoff_base=backoff_base,
-            sleep_fn=sleep_fn,
-        )
+        fields_arg = _capital_quote_fields()
+        try:
+            if fields_arg is not None:
+                table = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_quotes_list",
+                    category_arg,
+                    count=6500,
+                    fields=fields_arg,
+                    retries=retries,
+                    backoff_base=backoff_base,
+                    sleep_fn=sleep_fn,
+                )
+            else:
+                table = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_quotes_list",
+                    category_arg,
+                    count=6500,
+                    retries=retries,
+                    backoff_base=backoff_base,
+                    sleep_fn=sleep_fn,
+                )
+        except TypeError:
+            # Fallback for fake/stub clients that do not accept fields=
+            table = _call_tdx_with_retry(
+                holder,
+                "get_stock_quotes_list",
+                category_arg,
+                count=6500,
+                retries=retries,
+                backoff_base=backoff_base,
+                sleep_fn=sleep_fn,
+            )
+        records = _records_from_table(table)
         result: dict[str, float] = {}
-        for row in _records_from_table(table):
+        for row in records:
             raw_code = row.get("code") or row.get("stock_code")
             if raw_code is None:
                 continue
@@ -384,9 +524,109 @@ def _fetch_market_pre_close(
             pre_val = _finite_positive(row.get("pre_close"))
             if code and pre_val is not None:
                 result[code] = pre_val
-        return result
+        capital_snap = summarize_market_capital_quotes(records)
+        return result, capital_snap
     except Exception:
-        return {}
+        return {}, None
+
+
+def _fetch_market_pre_close(
+    holder: _ClientHolder,
+    *,
+    retries: int,
+    backoff_base: float,
+    sleep_fn: Callable[[float], None],
+) -> dict[str, float]:
+    """Backward-compatible wrapper returning only pre_close map."""
+    pre_map, _ = _fetch_market_quote_snapshot(
+        holder,
+        retries=retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+    return pre_map
+
+
+def sync_market_capital_snapshot(
+    repo: Any,
+    *,
+    trade_date: date,
+    now: datetime | None = None,
+    source: str = "tdx",
+    client: Any = None,
+    client_factory: Callable[[], Any] = _default_tdx_client_factory,
+    config: Config | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Lightweight (~1.6s) post-close capture of full-A main-force net inflow into DuckDB."""
+    cfg = config or Config()
+    current = _shanghai(now)
+    if not is_final_date(trade_date, current):
+        return {"written": False, "reason": "not_final_date"}
+    owns_client = client is None
+    holder = _ClientHolder(
+        client if client is not None else client_factory(),
+        client_factory=client_factory,
+        owns_client=owns_client,
+    )
+    try:
+        _, cap = _fetch_market_quote_snapshot(
+            holder,
+            retries=max(1, cfg.tdx_request_retries),
+            backoff_base=cfg.tdx_retry_backoff,
+            sleep_fn=sleep_fn,
+        )
+    finally:
+        if owns_client:
+            _close_client_quietly(holder.client)
+
+    if cap is None:
+        return {"written": False, "reason": "capital_fields_unavailable"}
+
+    upd_date = cap.get("server_update_date")
+    cov_ratio = float(cap.get("coverage_ratio") or 0.0)
+    if upd_date is not None and upd_date != trade_date:
+        return {
+            "written": False,
+            "reason": "server_update_date_mismatch",
+            "server_update_date": upd_date.isoformat(),
+            "coverage_ratio": round(cov_ratio, 4),
+        }
+    if cov_ratio < cfg.regime_capital_min_coverage:
+        return {
+            "written": False,
+            "reason": "coverage_below_threshold",
+            "server_update_date": upd_date.isoformat() if upd_date else None,
+            "coverage_ratio": round(cov_ratio, 4),
+        }
+
+    avail = datetime(trade_date.year, trade_date.month, trade_date.day, 16, 0, tzinfo=SHANGHAI)
+    row = {
+        "source": source,
+        "trade_date": trade_date,
+        "main_net_amount": cap["main_net_amount"],
+        "main_buy_net_amount": cap.get("main_buy_net_amount"),
+        "total_amount": cap.get("total_amount"),
+        "covered_stocks": cap.get("covered_stocks"),
+        "non_zero_stocks": cap.get("non_zero_stocks"),
+        "server_update_date": upd_date,
+        "server_update_time": cap.get("server_update_time"),
+        "fetched_at": current,
+        "available_at": avail,
+        "status": "final",
+    }
+    if hasattr(repo, "upsert_market_capital_daily"):
+        repo.upsert_market_capital_daily(row)
+    return {
+        "written": True,
+        "trade_date": trade_date.isoformat(),
+        "main_net_amount_yi": round(float(cap["main_net_amount"]) / 1e8, 2),
+        "covered_stocks": cap.get("covered_stocks"),
+        "non_zero_stocks": cap.get("non_zero_stocks"),
+        "coverage_ratio": round(cov_ratio, 4),
+        "server_update_date": upd_date.isoformat() if upd_date else None,
+        "server_update_time": cap.get("server_update_time"),
+    }
 
 
 def _detect_incremental_ex_rights(
@@ -664,10 +904,11 @@ def sync_members_and_stocks(
         if not full_refresh and hasattr(repo, "stock_sync_watermarks"):
             watermarks = repo.stock_sync_watermarks(source, before_date=trade_date)
 
-        # On current trading day's post-close sync, grab exact exchange pre_close in ~1.6s
+        # On current trading day's post-close sync, grab exact exchange pre_close & capital flow in ~1.6s
         market_pre_close: dict[str, float] = {}
+        capital_snapshot: dict[str, Any] | None = None
         if trade_date == started_at.date():
-            market_pre_close = _fetch_market_pre_close(
+            market_pre_close, capital_snapshot = _fetch_market_quote_snapshot(
                 holder,
                 retries=eff_retries,
                 backoff_base=eff_backoff,
@@ -889,6 +1130,49 @@ def sync_members_and_stocks(
         for rows in pending_breadth_rows_by_type.values():
             breadth_total += repo.upsert_sector_breadth(rows)
         summary["breadth_rows_written"] = breadth_total
+
+        if (
+            capital_snapshot is not None
+            and is_final_date(trade_date, started_at)
+            and hasattr(repo, "upsert_market_capital_daily")
+        ):
+            upd_date = capital_snapshot.get("server_update_date")
+            cov_ratio = float(capital_snapshot.get("coverage_ratio") or 0.0)
+            date_ok = upd_date is None or upd_date == trade_date
+            if date_ok and cov_ratio >= cfg.regime_capital_min_coverage:
+                cap_avail = datetime(
+                    trade_date.year, trade_date.month, trade_date.day, 16, 0, tzinfo=SHANGHAI
+                )
+                repo.upsert_market_capital_daily({
+                    "source": source,
+                    "trade_date": trade_date,
+                    "main_net_amount": capital_snapshot["main_net_amount"],
+                    "main_buy_net_amount": capital_snapshot.get("main_buy_net_amount"),
+                    "total_amount": capital_snapshot.get("total_amount"),
+                    "covered_stocks": capital_snapshot.get("covered_stocks"),
+                    "non_zero_stocks": capital_snapshot.get("non_zero_stocks"),
+                    "server_update_date": upd_date,
+                    "server_update_time": capital_snapshot.get("server_update_time"),
+                    "fetched_at": _shanghai(now),
+                    "available_at": cap_avail,
+                    "status": "final",
+                })
+                summary["market_capital"] = {
+                    "written": True,
+                    "main_net_amount_yi": round(float(capital_snapshot["main_net_amount"]) / 1e8, 2),
+                    "covered_stocks": capital_snapshot.get("covered_stocks"),
+                    "non_zero_stocks": capital_snapshot.get("non_zero_stocks"),
+                    "coverage_ratio": round(cov_ratio, 4),
+                    "server_update_date": upd_date.isoformat() if upd_date else None,
+                    "server_update_time": capital_snapshot.get("server_update_time"),
+                }
+            else:
+                summary["market_capital"] = {
+                    "written": False,
+                    "reason": "server_update_date_mismatch" if not date_ok else "coverage_below_threshold",
+                    "server_update_date": upd_date.isoformat() if upd_date else None,
+                    "coverage_ratio": round(cov_ratio, 4),
+                }
     finally:
         if owns_client:
             _close_client_quietly(holder.client)

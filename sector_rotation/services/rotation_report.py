@@ -696,6 +696,21 @@ def _render_single_selection_view(
             )
 
     date_label = "盘中日期" if view_mode == "intraday" else "收盘基准"
+    regime_gate = selection.get("market_regime_gate")
+    regime_summary_span = ""
+    if isinstance(regime_gate, Mapping) and regime_gate.get("total_score") is not None:
+        g_score = float(regime_gate["total_score"])
+        g_label = str(regime_gate.get("regime_label") or "中性")
+        g_cls = "st-ferment" if g_label == "强势" else "st-fade" if g_label == "弱势" else "st-climax"
+        regime_summary_span = (
+            f'<span><b>市场环境</b> <span class="badge {g_cls}">{escape(g_label)} {g_score:.1f}</span></span>'
+        )
+        if g_label == "弱势":
+            warnings.append(
+                f'<div class="warn-box"><b>市场环境弱势提示（{g_score:.1f}分 · {escape(str(regime_gate.get("model_version") or ""))}）</b>'
+                f'{escape(str(regime_gate.get("advice") or "当前市场环境偏弱，建议严控仓位与追高接力。"))}</div>'
+            )
+
     summary_items = [
         f'<span><b>{date_label}</b> {escape(trade_date)}</span>',
         f'<span><b>PIT口径</b> {escape(pit_status)}</span>',
@@ -706,6 +721,8 @@ def _render_single_selection_view(
         f'<span><b>强势观察池</b> {len(candidates)}</span>',
         f'<span>{escape(str(selection.get("research_status", "研究观察")))}</span>',
     ]
+    if regime_summary_span:
+        summary_items.insert(1, regime_summary_span)
     if validation_summary_span:
         summary_items.append(validation_summary_span)
 
@@ -908,6 +925,302 @@ def _render_selection_section(
     )
 
 
+def _regime_pill_class(label: str) -> str:
+    if label == "强势":
+        return "rg-strong"
+    if label == "弱势":
+        return "rg-weak"
+    return "rg-neutral"
+
+
+def _render_market_regime_single_view(
+    regime: Mapping[str, Any],
+    *,
+    view_mode: str,
+    outer_report_status: str,
+) -> str:
+    total = float(regime.get("total_score") or 0.0)
+    label = str(regime.get("regime_label") or "中性")
+    advice = str(regime.get("advice") or "")
+    model_ver = str(regime.get("model_version") or "market_regime_light_v1")
+    model_tag = "五因子 full_v1" if model_ver == "market_regime_full_v1" else "四因子 light_v1(不含资金)"
+    trade_date = str(regime.get("trade_date") or "—")
+    scores = regime.get("scores") or {}
+    comps = regime.get("components") or {}
+    eff_w = regime.get("effective_weights") or {}
+    fb = regime.get("zt_feedback") or {}
+    prev_delta = regime.get("prev_close_delta")
+    intraday_meta = regime.get("intraday_meta") or {}
+
+    banners: list[str] = []
+    if view_mode == "intraday":
+        raw_qt = str(intraday_meta.get("quote_time") or "")
+        qt_short = raw_qt[11:19] if len(raw_qt) >= 19 else (raw_qt or "实时")
+        elapsed = intraday_meta.get("elapsed_minutes")
+        factor = intraday_meta.get("projection_factor")
+        raw_s = intraday_meta.get("raw_intraday_score")
+        anc_s = intraday_meta.get("close_anchor_score")
+        anc_d = intraday_meta.get("close_anchor_date")
+        bw = intraday_meta.get("blend_weight")
+        blend_part = (
+            f" · 昨收锚({anc_d or 'T-1'}) {float(anc_s):.1f} 与盘中原始 {float(raw_s):.1f} 按权重 {float(bw) * 100:.0f}% 混合"
+            if anc_s is not None and raw_s is not None and bw is not None
+            else ""
+        )
+        banners.append(
+            f'<div class="notice"><b>盘中市场评分说明（禁外推离散家数）</b>'
+            f"快照 {escape(qt_short)} · 已开盘 {float(elapsed or 0):.0f}/240 分钟"
+            f"（仅成交额与主力资金按 {float(factor or 1):.2f}x 折算，涨跌家数与涨停家数保持实测值不外推）"
+            f"{escape(blend_part)}；盘中评分不落盘。</div>"
+        )
+        if intraday_meta.get("early_open_warning"):
+            banners.append(
+                f'<div class="warn-box"><b>开盘前15分钟提示</b>'
+                f'{escape(str(intraday_meta.get("early_open_note") or "开盘前15分钟量能与资金折算波动较大，仅供参考。"))}</div>'
+            )
+    elif outer_report_status == "intraday":
+        banners.append(
+            f'<div class="notice"><b>盘中隔离提示（昨收确认锚分）</b>'
+            f"以下为 {escape(trade_date)} 确认收盘市场环境评分，不受今日盘中波动影响。</div>"
+        )
+
+    delta_html = ""
+    if view_mode == "close" and isinstance(prev_delta, Mapping) and prev_delta.get("total_delta") is not None:
+        dv = float(prev_delta["total_delta"])
+        d_cls = "up-txt" if dv > 0 else "down-txt" if dv < 0 else "flat-txt"
+        delta_html = (
+            f'<span class="rg-delta {d_cls}">较{escape(str(prev_delta.get("prev_trade_date", ""))[5:])} '
+            f"{dv:+.1f}</span>"
+        )
+
+    # 5 component cards
+    idx_c = comps.get("index_trend") or {}
+    vol_c = comps.get("volume") or {}
+    brd_c = comps.get("breadth") or {}
+    zt_c = comps.get("zt_emotion") or {}
+    cap_c = comps.get("capital") or {}
+
+    idx_details = idx_c.get("details") or []
+    above_cnt = sum(1 for d in idx_details if d.get("above_ma20"))
+    rising_cnt = sum(1 for d in idx_details if d.get("ma20_rising"))
+    idx_sub = f"{above_cnt}/{len(idx_details) or 3} 站上MA20 · {rising_cnt}/{len(idx_details) or 3} 均线向上"
+
+    vol_today = vol_c.get("today_yi")
+    vol_delta = vol_c.get("delta_pct")
+    vol_raw = vol_c.get("raw_today_yi")
+    if view_mode == "intraday" and vol_raw is not None and vol_today is not None:
+        vol_sub = f"实测 {float(vol_raw):.0f}亿 → 折算 {float(vol_today):.0f}亿"
+        if vol_delta is not None:
+            vol_sub += f" ({float(vol_delta):+.1f}%)"
+    elif vol_today is not None:
+        vol_sub = f"全A {float(vol_today):.0f}亿"
+        if vol_delta is not None:
+            vol_sub += f" (较20日均 {float(vol_delta):+.1f}%)"
+    else:
+        vol_sub = "历史成交额不足"
+
+    brd_sub = (
+        f"{int(brd_c.get('up_count') or 0)}涨 / {int(brd_c.get('down_count') or 0)}跌 / "
+        f"{int(brd_c.get('flat_count') or 0)}平 · 行业{int(brd_c.get('hy_up_count') or 0)}/{int(brd_c.get('hy_total_count') or 0)}涨"
+    )
+    zt_sub = (
+        f"非ST {int(zt_c.get('today_zt_nonst') or 0)}涨停 / {int(zt_c.get('today_dt_nonst') or 0)}跌停"
+        f" · 连板{int(zt_c.get('streak_count') or 0)} · 最高{int(zt_c.get('max_streak') or 0)}板"
+    )
+
+    cap_score = scores.get("capital")
+    cap_net = cap_c.get("main_net_yi")
+    cap_raw = cap_c.get("raw_main_net_yi")
+    if cap_score is not None and cap_net is not None:
+        if view_mode == "intraday" and cap_raw is not None:
+            cap_sub = f"实测 {float(cap_raw):+.1f}亿 → 折算 {float(cap_net):+.1f}亿"
+        else:
+            cap_sub = f"净额 {float(cap_net):+.1f}亿 · 覆盖{int(cap_c.get('non_zero_stocks') or 0)}股"
+    else:
+        cap_sub = "当日资金快照缺失（按四因子归一化）"
+
+    cards_spec = [
+        ("大盘趋势", scores.get("index_trend"), eff_w.get("index_trend", 0.25), idx_sub),
+        ("全A成交额", scores.get("volume"), eff_w.get("volume", 0.20), vol_sub),
+        ("赚钱效应", scores.get("breadth"), eff_w.get("breadth", 0.25), brd_sub),
+        ("涨停情绪", scores.get("zt_emotion"), eff_w.get("zt_emotion", 0.20), zt_sub),
+        ("主力资金", cap_score, eff_w.get("capital", 0.0), cap_sub),
+    ]
+    cards_html = []
+    for title, sc_val, w_val, sub_txt in cards_spec:
+        w_pct = f"{float(w_val) * 100:.0f}%" if float(w_val or 0) > 0 else "未计入"
+        if sc_val is None:
+            val_html = '<strong class="flat-txt">—</strong>'
+            bar_w = 0.0
+            bar_cls = "rg-bar-muted"
+        else:
+            sv = float(sc_val)
+            val_html = f"<strong>{sv:.1f}</strong>"
+            bar_w = max(0.0, min(100.0, sv))
+            bar_cls = "rg-bar-strong" if sv >= 75 else "rg-bar-weak" if sv < 45 else "rg-bar-mid"
+        cards_html.append(
+            '<div class="rg-card">'
+            f'<div class="rg-card-top"><span>{escape(title)} <em>{escape(w_pct)}</em></span>{val_html}</div>'
+            f'<div class="rg-bar"><i class="{bar_cls}" style="width:{bar_w:.1f}%"></i></div>'
+            f'<small class="sub">{escape(sub_txt)}</small>'
+            "</div>"
+        )
+
+    # Yesterday ZT feedback one-liner
+    fb_prev_cnt = int(fb.get("prev_zt_count") or 0)
+    fb_valid = int(fb.get("valid_count") or 0)
+    fb_prev_dt = str(fb.get("prev_trade_date") or "T-1")
+    if fb_prev_cnt > 0 and fb_valid > 0:
+        med = float(fb.get("median_pct") or 0.0)
+        mean_v = float(fb.get("mean_pct") or 0.0)
+        pos_r = float(fb.get("positive_ratio") or 0.0) * 100.0
+        prom = int(fb.get("promoted_count") or 0)
+        ld = int(fb.get("limit_down_count") or 0)
+        susp_m = int(fb.get("suspended_count") or 0) + int(fb.get("missing_count") or 0)
+        med_cls = "up-txt" if med > 0 else "down-txt" if med < 0 else "flat-txt"
+        fb_html = (
+            f'<div class="rg-fb"><b>昨日涨停股今日反馈</b>'
+            f'<span>{escape(fb_prev_dt[5:])} 非ST {fb_prev_cnt}股(有效{fb_valid})</span>'
+            f'<span>中位数 <b class="{med_cls}">{med:+.2f}%</b></span>'
+            f"<span>均值 {mean_v:+.2f}%</span>"
+            f"<span>正收益 <b>{pos_r:.1f}%</b></span>"
+            f"<span>晋级连板 <b>{prom}</b> 家</span>"
+            f"<span>跌停 <b>{ld}</b> 家</span>"
+            + (f"<span>停牌/缺价 {susp_m} 家</span>" if susp_m > 0 else "")
+            + "</div>"
+        )
+    else:
+        fb_html = '<div class="rg-fb"><b>昨日涨停股今日反馈</b><span class="sub">暂无昨日非ST涨停样本数据。</span></div>'
+
+    # Collapsible raw observations
+    idx_obs = "；".join(
+        f"{d.get('index_name', d.get('index_code'))} {d.get('close') if d.get('close') is not None else '—'}"
+        f"(MA20 {d.get('ma20') if d.get('ma20') is not None else '—'}"
+        f"{'↑' if d.get('ma20_rising') else '↓' if d.get('ma20_rising') is False else ''}, {d.get('score')}分)"
+        for d in idx_details
+    ) or "无"
+    hs_part = (
+        f"；沪深对照(000001+399106) {float(vol_c['hs_today_yi']):.1f}亿 / 20日均 {float(vol_c['hs_avg20_yi']):.1f}亿"
+        f" (分 {vol_c.get('hs_score')})"
+        if vol_c.get("hs_today_yi") is not None and vol_c.get("hs_avg20_yi") is not None
+        else ""
+    )
+    top_streaks = zt_c.get("top_streaks") or []
+    streak_txt = (
+        "、".join(f"{s.get('stock_name')}({s.get('streak')}板)" for s in top_streaks[:6])
+        if top_streaks
+        else "无"
+    )
+    val_chk = regime.get("validation_check") or {}
+    val_warns = val_chk.get("warnings") or []
+    detail_items = [
+        f"<li><b>核心指数趋势：</b>{escape(idx_obs)}。</li>",
+        f"<li><b>成交额基线（{escape(str(vol_c.get('basis') or '880003'))}）：</b>"
+        f"今日 {vol_c.get('today_yi') or '—'}亿 / 前20日均 {vol_c.get('avg20_yi') or '—'}亿"
+        f"（样本 {vol_c.get('history_days') or 0}日）{escape(hs_part)}。</li>",
+        f"<li><b>全A广度与行业：</b>全A共 {int(brd_c.get('total_stocks') or 0)} 股"
+        f"（有效 {int(brd_c.get('active_stocks') or 0)} / 停牌 {int(brd_c.get('suspended_stocks') or 0)}）："
+        f"{int(brd_c.get('up_count') or 0)}涨 / {int(brd_c.get('down_count') or 0)}跌 / {int(brd_c.get('flat_count') or 0)}平；"
+        f"不含平盘旧口径分 {brd_c.get('legacy_score_ex_flat')}；"
+        f"HY行业 {int(brd_c.get('hy_up_count') or 0)}/{int(brd_c.get('hy_total_count') or 0)} 上涨。</li>",
+        f"<li><b>涨停情绪双口径：</b>当前模式 {escape(str(zt_c.get('mode') or 'tdx_v1'))} "
+        f"(tdx_v1={zt_c.get('tdx_v1_score')} / 原公式对照={zt_c.get('legacy_score')})；"
+        f"前20日非ST涨停均值 {zt_c.get('avg20_zt_nonst') or '—'}；"
+        f"含ST全口径 {zt_c.get('today_zt_all')}涨停/{zt_c.get('today_dt_all')}跌停；"
+        f"连板前列：{escape(streak_txt)}。</li>",
+        f"<li><b>主力资金（TDX 0x122B）：</b>"
+        + (
+            f"净额 {float(cap_net):+.2f}亿，非零覆盖 {cap_c.get('non_zero_stocks')}/{cap_c.get('covered_stocks')} 股，"
+            f"服务器更新 {escape(str(cap_c.get('server_update_date') or '—'))} {escape(str(cap_c.get('server_update_time') or ''))}。"
+            if cap_net is not None
+            else f"无有效资金快照（{escape(str(cap_c.get('missing_reason') or 'missing'))}），模型已严格切换至 {escape(model_ver)}。"
+        )
+        + "</li>",
+        f'<li><b>研究声明：</b>{escape(str(regime.get("research_note") or "研究观察，不构成投资建议。"))}</li>',
+    ]
+    if val_warns:
+        detail_items.append(
+            f'<li><b>核验提示：</b>{escape("；".join(str(w) for w in val_warns))}。</li>'
+        )
+
+    status_tag = "盘中实时" if view_mode == "intraday" else "收盘确认"
+    return (
+        f'{"".join(banners)}'
+        '<div class="rg-hero">'
+        f'<div class="rg-score-box"><span class="rg-score">{total:.1f}</span>'
+        f'<span class="rg-pill {_regime_pill_class(label)}">{escape(label)}</span>{delta_html}</div>'
+        '<div class="rg-meta">'
+        f'<div class="rg-tags"><span>{escape(trade_date)} · {status_tag}</span>'
+        f'<span>{escape(model_tag)}</span><span>100% TDX 同源</span></div>'
+        f'<p class="rg-advice">{escape(advice)}</p>'
+        "</div></div>"
+        f'<div class="rg-grid">{"".join(cards_html)}</div>'
+        f"{fb_html}"
+        '<details class="hs-details rg-details"><summary>原始观测、双口径对照与数据核验明细</summary>'
+        f'<ul>{"".join(detail_items)}</ul></details>'
+    )
+
+
+def _render_market_regime_section(
+    market_regime: Mapping[str, Any],
+    *,
+    report_status: str,
+) -> str:
+    reg_status = str(market_regime.get("report_status") or report_status)
+    close_baseline = market_regime.get("close_baseline")
+    has_dual = (
+        reg_status == "intraday"
+        and isinstance(close_baseline, Mapping)
+        and close_baseline.get("report_status") == "close"
+    )
+    if reg_status == "intraday":
+        live_score = float(market_regime.get("total_score") or 0.0)
+        pills_html = ""
+        views_html = (
+            '<div class="model-view active" data-model-view="rg-intraday">'
+            + _render_market_regime_single_view(
+                market_regime, view_mode="intraday", outer_report_status=report_status
+            )
+            + "</div>"
+        )
+        if has_dual:
+            assert isinstance(close_baseline, Mapping)
+            close_score = float(close_baseline.get("total_score") or 0.0)
+            close_dt = str(close_baseline.get("trade_date") or "昨收")
+            pills_html = (
+                '<div class="model-switch">'
+                f'<button type="button" class="pill active" data-model-target="rg-intraday">'
+                f"盘中实时 ({live_score:.1f})</button>"
+                f'<button type="button" class="pill" data-model-target="rg-close">'
+                f"昨收确认 · {escape(close_dt)} ({close_score:.1f})</button>"
+                "</div>"
+            )
+            views_html += (
+                '<div class="model-view" data-model-view="rg-close">'
+                + _render_market_regime_single_view(
+                    close_baseline, view_mode="close", outer_report_status="intraday"
+                )
+                + "</div>"
+            )
+        return (
+            '<section class="hotspots-block regime-block" id="market-regime">'
+            '<div class="hs-head"><h2>市场环境评分（研究观察）</h2>'
+            f"{pills_html}</div>"
+            f"{views_html}"
+            "</section>"
+        )
+
+    pane = _render_market_regime_single_view(
+        market_regime, view_mode="close", outer_report_status=report_status
+    )
+    return (
+        '<section class="hotspots-block regime-block" id="market-regime">'
+        '<div class="hs-head"><h2>市场环境评分（研究观察）</h2></div>'
+        f"{pane}"
+        "</section>"
+    )
+
+
 def render_report(
     target_dates: list[date],
     rankings: dict[str, dict[date, list[dict]]],
@@ -920,6 +1233,7 @@ def render_report(
     collection_finished_at: datetime | None = None,
     hotspots: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
+    market_regime: dict[str, Any] | None = None,
 ) -> str:
     if report_status not in {"close", "intraday"}:
         raise ValueError("report_status 必须为 close 或 intraday")
@@ -981,6 +1295,11 @@ def render_report(
             f'</table></div>{hotspot_section}</section>'
         )
 
+    regime_section = (
+        _render_market_regime_section(market_regime, report_status=report_status)
+        if market_regime is not None
+        else ""
+    )
     selection_section = (
         _render_selection_section(selection, report_status=report_status)
         if selection is not None
@@ -1031,11 +1350,29 @@ thead em{{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px
 .st-diverge{{background:#f3e8ff;color:#7e22ce}} .st-fade{{background:#dcfce7;color:#15803d}} .st-normal{{background:#f1f5f9;color:#475569}} .st-unknown{{background:#e2e8f0;color:#64748b}}
 .stage-chips{{display:flex;flex-wrap:wrap;gap:6px}}
 .trail{{display:flex;flex-wrap:wrap;gap:3px;margin-bottom:2px}} .dot{{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;white-space:nowrap}}
+.regime-block{{margin-top:0;margin-bottom:20px;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:var(--card)}}
+.rg-hero{{display:flex;flex-wrap:wrap;align-items:center;gap:14px 20px;margin-bottom:12px}}
+.rg-score-box{{display:flex;align-items:baseline;gap:8px}} .rg-score{{font-size:34px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}}
+.rg-pill{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700}}
+.rg-strong{{background:#fee2e2;color:#b91c1c}} .rg-neutral{{background:#fef3c7;color:#b45309}} .rg-weak{{background:#dcfce7;color:#15803d}}
+.rg-delta{{font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}}
+.rg-meta{{flex:1;min-width:240px}} .rg-tags{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}}
+.rg-tags span{{background:#f1f5f9;color:#475569;padding:2px 8px;border-radius:6px;font-size:11px}}
+.rg-advice{{margin:0;font-size:13px;color:#334155}}
+.rg-grid{{display:grid;grid-template-columns:repeat(5,minmax(140px,1fr));gap:10px;margin-bottom:10px}}
+.rg-card{{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:5px}}
+.rg-card-top{{display:flex;align-items:baseline;justify-content:space-between;gap:6px;font-size:13px}}
+.rg-card-top em{{font-style:normal;color:var(--muted);font-size:11px}} .rg-card-top strong{{font-size:17px;font-variant-numeric:tabular-nums}}
+.rg-bar{{height:5px;background:#e2e8f0;border-radius:999px;overflow:hidden}} .rg-bar i{{display:block;height:100%;border-radius:999px}}
+.rg-bar-strong{{background:#d43d3d}} .rg-bar-mid{{background:#d97706}} .rg-bar-weak{{background:#16865a}} .rg-bar-muted{{background:#cbd5e1}}
+.rg-fb{{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:8px 12px;font-size:12px;margin-bottom:6px}}
+.rg-details{{margin-top:4px}}
 tr.hidden{{display:none}}
-footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:700px){{main{{padding:20px 12px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}
+footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:900px){{.rg-grid{{grid-template-columns:repeat(2,1fr)}}}} @media(max-width:700px){{main{{padding:20px 12px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>
 <h1>A股五日热点轮动（{status_label}）</h1><p class="subtitle">{subtitle}</p>
 <div class="notice"><b>实验数据提示</b>本报告来自 easy_tdx 隔离探测数据，未写入正式数据库。目录是采集时的当前目录，并非历史点时目录；板块 ID 长期稳定性、日线收盘最终性及独立行情一致性尚未通过正式验收。{"最新日期为采集时的盘中值，不是收盘价。" if report_status == "intraday" else ""}报告仅用于观察轮动，不构成投资建议。</div>
+{regime_section}
 <div class="tabs"><button class="active" data-target="GN">概念板块</button><button data-target="HY">行业板块</button></div>
 {"".join(sections)}
 {selection_section}
@@ -1084,6 +1421,8 @@ def generate_report(
     hotspots_output: Path | None = None,
     selection: dict[str, Any] | None = None,
     selection_output: Path | None = None,
+    market_regime: dict[str, Any] | None = None,
+    regime_output: Path | None = None,
 ) -> Path:
     dates, rankings, coverage = load_rankings(
         raw_dir, trading_days, as_of=as_of, include_as_of=include_as_of,
@@ -1096,6 +1435,7 @@ def generate_report(
         collection_finished_at=collection_finished_at,
         hotspots=hotspots,
         selection=selection,
+        market_regime=market_regime,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html, encoding="utf-8")
@@ -1109,6 +1449,12 @@ def generate_report(
         selection_output.parent.mkdir(parents=True, exist_ok=True)
         selection_output.write_text(
             json.dumps(selection, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    if market_regime is not None and regime_output is not None:
+        regime_output.parent.mkdir(parents=True, exist_ok=True)
+        regime_output.write_text(
+            json.dumps(market_regime, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     return output

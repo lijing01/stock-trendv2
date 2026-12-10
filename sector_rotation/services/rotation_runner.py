@@ -105,6 +105,15 @@ def valid_cached_report(
             return None
         if sel_digest != selection_sha256:
             return None
+    regime_path = metadata.get("regime_path")
+    regime_sha256 = metadata.get("regime_sha256")
+    if regime_path and regime_sha256:
+        try:
+            reg_digest = hashlib.sha256(Path(regime_path).read_bytes()).hexdigest()
+        except OSError:
+            return None
+        if reg_digest != regime_sha256:
+            return None
     return metadata
 
 
@@ -144,6 +153,20 @@ def _read_valid_close_selection(path: Path) -> dict[str, Any] | None:
         payload.get("schema_version") != 1
         or payload.get("report_status") != "close"
         or not payload.get("trade_date")
+    ):
+        return None
+    return payload
+
+
+def _read_valid_close_regime(path: Path) -> dict[str, Any] | None:
+    payload = _read_metadata(path)
+    if not payload:
+        return None
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("report_status") != "close"
+        or not payload.get("trade_date")
+        or payload.get("total_score") is None
     ):
         return None
     return payload
@@ -502,6 +525,7 @@ def _render(
     hotspots: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
     *,
+    market_regime: dict[str, Any] | None = None,
     preloaded_series_by_type: Mapping[str, list[Any]] | None = None,
     source_note: str | None = None,
 ) -> str:
@@ -546,6 +570,7 @@ def _render(
         collection_finished_at=finished_at,
         hotspots=hotspots,
         selection=selection,
+        market_regime=market_regime,
     )
 
 
@@ -796,16 +821,133 @@ def _default_benchmark_sync(
     market: int,
     bars: int,
     now: datetime,
+    db_path: Path | None = None,
 ) -> dict[str, Any]:
-    from .benchmark_sync import sync_benchmark_csv
+    from .benchmark_sync import sync_core_indices
 
-    return sync_benchmark_csv(
+    return sync_core_indices(
         output_path,
+        db_path=db_path,
         code=code,
         market=market,
         bars=bars,
         now=now,
     )
+
+
+def _ensure_market_capital_snapshot(
+    db_path: Path,
+    *,
+    trade_date: date,
+    now: datetime,
+    config: Config,
+    source: str = "tdx",
+) -> dict[str, Any] | None:
+    """Backfill today's post-close full-A capital snapshot (~1.6s) when members-sync was reused."""
+    from ..storage.repository import SectorRepository
+    from .members_sync import sync_market_capital_snapshot
+
+    repo = SectorRepository(db_path, read_only=False)
+    try:
+        existing = repo.market_capital_on_date(source, trade_date, as_of=now)
+        if existing is not None and existing.get("main_net_amount") is not None:
+            return {"written": False, "reason": "already_present"}
+        return sync_market_capital_snapshot(
+            repo,
+            trade_date=trade_date,
+            now=now,
+            source=source,
+            config=config,
+        )
+    except Exception as exc:
+        return {"written": False, "reason": f"error:{type(exc).__name__}:{exc}"}
+    finally:
+        repo.close()
+
+
+def _build_market_regime(
+    *,
+    db_path: Path | None,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    close_regime_path: Path,
+    intraday_snapshot: Any | None = None,
+    intraday_hy_series: list[Any] | None = None,
+    force_check: bool = False,
+    source: str = "tdx",
+) -> dict[str, Any] | None:
+    """Build close (persisted) or intraday (strictly in-memory) TDX market regime score."""
+    if db_path is None or not db_path.is_file():
+        return None
+    from ..storage.repository import SectorRepository
+    from .intraday_selection import compute_intraday_projection
+    from .market_regime import (
+        ALL_CORE_CODES,
+        build_close_market_regime,
+        build_intraday_market_regime,
+    )
+
+    if report_status == "close":
+        repo = SectorRepository(db_path, read_only=False)
+        try:
+            latest_idx = repo.latest_index_dates(source, ALL_CORE_CODES, as_of=finished_at)
+            if not latest_idx and not force_check:
+                return None
+            return build_close_market_regime(
+                repo,
+                target_date,
+                trading_days=calendar,
+                known_at=finished_at,
+                config=config,
+                source=source,
+                persist=True,
+            )
+        finally:
+            repo.close()
+
+    # Intraday: strictly read-only DB access + in-memory snapshot
+    if intraday_snapshot is None:
+        return None
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        latest_idx = repo.latest_index_dates(source, ALL_CORE_CODES, as_of=finished_at)
+        has_live_idx = bool(getattr(intraday_snapshot, "index_bars", None))
+        if not latest_idx and not has_live_idx:
+            return None
+        close_anchor = _read_valid_close_regime(close_regime_path)
+        if close_anchor is None:
+            prior_days = [d for d in calendar if d < target_date]
+            if prior_days:
+                try:
+                    close_anchor = build_close_market_regime(
+                        repo,
+                        prior_days[-1],
+                        trading_days=calendar,
+                        known_at=finished_at,
+                        config=config,
+                        source=source,
+                        persist=False,
+                    )
+                except Exception:
+                    close_anchor = None
+        projection = compute_intraday_projection(getattr(intraday_snapshot, "quote_time", finished_at))
+        return build_intraday_market_regime(
+            repo,
+            intraday_snapshot,
+            intraday_hy_series or [],
+            target_date=target_date,
+            trading_days=calendar,
+            projection=projection,
+            close_anchor=close_anchor,
+            known_at=finished_at,
+            config=config,
+            source=source,
+        )
+    finally:
+        repo.close()
 
 
 def _default_members_sync(
@@ -907,6 +1049,8 @@ def run(
     resolved_close_hotspots = close_hotspots_path or output.with_name(f"{output.stem}-hotspots-close.json")
     resolved_selection_output = selection_output or output.with_name(f"{output.stem}-selection.json")
     resolved_close_selection = close_selection_path or output.with_name(f"{output.stem}-selection-close.json")
+    resolved_regime_output = output.with_name(f"{output.stem}-regime.json")
+    resolved_close_regime = output.with_name(f"{output.stem}-regime-close.json")
 
     use_duckdb = (probe_fn is None) if use_duckdb_sectors is None else (use_duckdb_sectors and probe_fn is None)
     effective_benchmark_path = benchmark_path
@@ -922,6 +1066,24 @@ def run(
     effective_enforce_floor = (
         is_default_source if enforce_catalog_floor is None else enforce_catalog_floor
     )
+
+    # Share one in-memory intraday snapshot across selection and market_regime
+    shared_intraday_snapshot_box: list[Any] = []
+    effective_intraday_fetcher = intraday_fetcher
+    if decision.report_status == "intraday":
+        def _memoized_intraday_fetcher(*args: Any, **kwargs: Any) -> Any:
+            if shared_intraday_snapshot_box:
+                return shared_intraday_snapshot_box[0]
+            if intraday_fetcher is not None:
+                snap = intraday_fetcher(*args, **kwargs)
+            else:
+                from .intraday_selection import fetch_intraday_market_snapshot
+
+                snap = fetch_intraday_market_snapshot(*args, **kwargs)
+            shared_intraday_snapshot_box.append(snap)
+            return snap
+
+        effective_intraday_fetcher = _memoized_intraday_fetcher
 
     prev_close_raw_dir: Path | None = None
     prev_close_hotspots = _read_valid_close_hotspots(resolved_close_hotspots)
@@ -942,14 +1104,23 @@ def run(
             )
             effective_db_path = db_path or Path(cfg.db_path)
 
-            run_bench_sync = benchmark_sync_fn or _default_benchmark_sync
-            benchmark_sync_info = run_bench_sync(
-                effective_benchmark_path,
-                code=benchmark_code,
-                market=benchmark_market,
-                bars=benchmark_bars,
-                now=now,
-            )
+            if benchmark_sync_fn is not None:
+                benchmark_sync_info = benchmark_sync_fn(
+                    effective_benchmark_path,
+                    code=benchmark_code,
+                    market=benchmark_market,
+                    bars=benchmark_bars,
+                    now=now,
+                )
+            else:
+                benchmark_sync_info = _default_benchmark_sync(
+                    effective_benchmark_path,
+                    code=benchmark_code,
+                    market=benchmark_market,
+                    bars=benchmark_bars,
+                    now=now,
+                    db_path=effective_db_path,
+                )
 
             resolved_members_dir = members_raw_dir or (
                 data_root / f"members-{decision.target_date.strftime('%Y%m%d')}"
@@ -967,6 +1138,15 @@ def run(
                     "db_path": str(effective_db_path),
                     "pit_status": "pit_exact",
                 }
+                if members_sync_fn is None:
+                    cap_res = _ensure_market_capital_snapshot(
+                        effective_db_path,
+                        trade_date=decision.target_date,
+                        now=now,
+                        config=cfg,
+                    )
+                    if cap_res is not None:
+                        members_sync_info["market_capital_sync"] = cap_res
             else:
                 if members_sync_fn is not None:
                     sync_res = members_sync_fn(
@@ -1219,7 +1399,7 @@ def run(
                 benchmark_path=effective_benchmark_path,
                 close_selection_path=resolved_close_selection,
                 allow_static_members_replay=allow_static_members_replay,
-                intraday_fetcher=intraday_fetcher,
+                intraday_fetcher=effective_intraday_fetcher,
                 benchmark_code=benchmark_code,
                 benchmark_market=benchmark_market,
                 preloaded_close_series=close_series_by_type,
@@ -1279,7 +1459,7 @@ def run(
                 benchmark_path=effective_benchmark_path,
                 close_selection_path=resolved_close_selection,
                 allow_static_members_replay=allow_static_members_replay,
-                intraday_fetcher=intraday_fetcher,
+                intraday_fetcher=effective_intraday_fetcher,
                 benchmark_code=benchmark_code,
                 benchmark_market=benchmark_market,
             )
@@ -1291,6 +1471,39 @@ def run(
             )
 
         finished_at = datetime.fromisoformat(summary["finished_at"]).astimezone(SHANGHAI)
+        live_hy_for_regime: list[Any] | None = None
+        if render_series_by_type is not None:
+            live_hy_for_regime = list(render_series_by_type.get("HY") or [])
+        elif raw_dir_for_run is not None and decision.report_status == "intraday":
+            try:
+                from .hotspots import load_probe_series
+
+                _, _, loaded_series, _ = load_probe_series(
+                    raw_dir_for_run, calendar_values, as_of=decision.target_date, include_as_of=True
+                )
+                live_hy_for_regime = list(loaded_series.get("HY") or [])
+            except Exception:
+                live_hy_for_regime = None
+
+        intraday_snap_for_regime = (
+            shared_intraday_snapshot_box[0] if shared_intraday_snapshot_box else None
+        )
+        market_regime = _build_market_regime(
+            db_path=effective_db_path,
+            calendar=calendar_values,
+            target_date=decision.target_date,
+            report_status=decision.report_status,
+            finished_at=finished_at,
+            config=cfg,
+            close_regime_path=resolved_close_regime,
+            intraday_snapshot=intraday_snap_for_regime,
+            intraday_hy_series=live_hy_for_regime,
+            force_check=bool(
+                benchmark_sync_info is not None
+                and benchmark_sync_info.get("index_rows_written") is not None
+            ),
+        )
+
         validation_checks: list[dict[str, Any]] = [catalog_drift_check]
         if members_sync_validation is not None:
             validation_checks.append(members_sync_validation)
@@ -1299,6 +1512,8 @@ def run(
             for key in ("index_constituent_consistency", "date_alignment"):
                 if isinstance(sel_checks.get(key), dict):
                     validation_checks.append(sel_checks[key])
+        if market_regime is not None and isinstance(market_regime.get("validation_check"), dict):
+            validation_checks.append(market_regime["validation_check"])
 
         data_validation = build_run_validation_report(
             validation_checks,
@@ -1317,12 +1532,23 @@ def run(
             )
         if selection is not None:
             selection["data_validation"] = data_validation
+            if market_regime is not None:
+                selection["market_regime_gate"] = {
+                    "trade_date": market_regime.get("trade_date"),
+                    "report_status": market_regime.get("report_status"),
+                    "model_version": market_regime.get("model_version"),
+                    "total_score": market_regime.get("total_score"),
+                    "regime_label": market_regime.get("regime_label"),
+                    "advice": market_regime.get("advice"),
+                }
 
         render_kwargs: dict[str, Any] = {}
         if render_series_by_type is not None:
             render_kwargs["preloaded_series_by_type"] = render_series_by_type
         if render_source_note is not None:
             render_kwargs["source_note"] = render_source_note
+        if market_regime is not None:
+            render_kwargs["market_regime"] = market_regime
 
         if hotspots is None and selection is None:
             html = _render(
@@ -1396,6 +1622,17 @@ def run(
             if decision.report_status == "close":
                 metadata["close_selection_path"] = str(resolved_close_selection)
                 publish_files.append((resolved_close_selection, selection_bytes))
+        if market_regime is not None:
+            regime_bytes = json.dumps(market_regime, ensure_ascii=False, indent=2).encode("utf-8")
+            metadata["regime_path"] = str(resolved_regime_output)
+            metadata["regime_sha256"] = hashlib.sha256(regime_bytes).hexdigest()
+            metadata["regime_model_version"] = market_regime.get("model_version")
+            metadata["regime_total_score"] = market_regime.get("total_score")
+            metadata["regime_label"] = market_regime.get("regime_label")
+            publish_files.append((resolved_regime_output, regime_bytes))
+            if decision.report_status == "close":
+                metadata["close_regime_path"] = str(resolved_close_regime)
+                publish_files.append((resolved_close_regime, regime_bytes))
         publish_files.append(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
@@ -1445,6 +1682,11 @@ def run(
         if selection is not None:
             result["selection"] = str(resolved_selection_output)
             result["selection_pit_status"] = selection.get("pit_status")
+        if market_regime is not None:
+            result["regime"] = str(resolved_regime_output)
+            result["regime_score"] = market_regime.get("total_score")
+            result["regime_label"] = market_regime.get("regime_label")
+            result["regime_model_version"] = market_regime.get("model_version")
         return result
     except Exception as exc:
         preservation = (
