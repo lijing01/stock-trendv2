@@ -272,7 +272,7 @@ def test_four_quadrant_resonance_composite_score_and_lifecycle_windows():
     assert res.stocks["S_FADE"].lifecycle_window == "avoid_fade"
 
 
-def test_layer1_stock_screener_filters_and_end_to_end_html_report():
+def test_layer1_stock_screener_filters_and_end_to_end_html_report(monkeypatch):
     days = _days(70)
     as_of = days[-1]
     bench = [BenchmarkDaily(d, 100.0 * (1.001 ** i)) for i, d in enumerate(days)]
@@ -328,7 +328,9 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report():
         _sector_series("industry", "HY4", "弱行业3", days, -0.008, recent_amount_mult=0.7),
     ]
     c_members = {
-        "GN1": ["600001", "600006", "600007", "600008", "600009"],
+        # 699999 deliberately has no stock bars.  M3-A must retain this member in
+        # the frozen universe instead of losing it through an inner join.
+        "GN1": ["600001", "600006", "600007", "600008", "600009", "699999"],
         "GN2": ["600001", "600006", "600007", "600008"],  # J=4/5=0.80 -> clusters with GN1
         "GN3": ["600010", "600011", "600012"],  # all negative -> flagged weight_distorted
     }
@@ -339,6 +341,7 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report():
         "HY4": ["600013", "600014"],
     }
 
+    snapshot_capture: dict = {}
     payload = build_dual_sector_selection(
         trade_date=as_of,
         trading_days=days,
@@ -351,6 +354,7 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report():
         config=Config(breadth_coverage_threshold=0.8, weight_distortion_min_vol_up_ratio=0.0),
         pit_status="pit_exact",
         known_at=datetime(as_of.year, as_of.month, as_of.day, 16, 30, tzinfo=TZ),
+        snapshot_capture=snapshot_capture,
     )
 
     assert payload["report_status"] == "close"
@@ -362,6 +366,81 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report():
     assert [row["stock_code"] for row in payload["candidate_stocks"]] == ["600001"]
     assert payload["candidate_stocks"][0]["cluster_name"] == "AI算力"
     assert payload["candidate_stocks"][0]["industry_name"] == "通信设备"
+
+    # Internal M3-A capture is complete, JSON-safe, and does not alter the public
+    # report payload.  The ranked pool is frozen before the Top-N report slice.
+    assert snapshot_capture["eligible"] is True
+    assert snapshot_capture["reason"] is None
+    assert len(snapshot_capture["rows"]) == len(stock_bars) + 1
+    by_code = {row["stock_code"]: row for row in snapshot_capture["rows"]}
+    assert by_code["600001"]["pool_rank"] == 1
+    assert by_code["600001"]["displayed"] is True
+    assert by_code["600001"]["passed"] is True
+    assert by_code["600001"]["quadrant"] == "dual_resonance"
+    assert by_code["699999"]["tradable"] is False
+    assert by_code["699999"]["details"]["raw_state"]["has_today_bar"] is False
+    assert by_code["699999"]["details"]["screen"] is None
+    assert by_code["699999"]["details"]["membership_source"] == ["concept"]
+    assert by_code["600003"]["details"]["raw_state"]["is_suspended"] is True
+    json.dumps(snapshot_capture, ensure_ascii=False)
+
+    replay_capture: dict = {}
+    build_dual_sector_selection(
+        trade_date=as_of,
+        trading_days=days,
+        concept_series=concepts,
+        industry_series=industries,
+        benchmark=bench,
+        concept_members=c_members,
+        industry_members=i_members,
+        stock_bars_by_code=stock_bars,
+        config=Config(breadth_coverage_threshold=0.8, weight_distortion_min_vol_up_ratio=0.0),
+        pit_status="static_members_replay",
+        snapshot_capture=replay_capture,
+    )
+    assert replay_capture["eligible"] is False
+    assert "pit_status_not_exact" in replay_capture["reason"]
+
+    warmup_capture: dict = {}
+    build_dual_sector_selection(
+        trade_date=days[29],
+        trading_days=days[:30],
+        concept_series=concepts,
+        industry_series=industries,
+        benchmark=bench,
+        concept_members=c_members,
+        industry_members=i_members,
+        stock_bars_by_code=stock_bars,
+        config=Config(breadth_coverage_threshold=0.8, weight_distortion_min_vol_up_ratio=0.0),
+        pit_status="pit_exact",
+        snapshot_capture=warmup_capture,
+    )
+    assert warmup_capture["eligible"] is False
+    assert "stock_history_not_warmed_up" in warmup_capture["reason"]
+
+    import sector_rotation.services.stock_selector as stock_selector_module
+
+    def fail_capture(*_args, **_kwargs):
+        raise RuntimeError("synthetic capture failure")
+
+    monkeypatch.setattr(stock_selector_module, "_populate_snapshot_capture", fail_capture)
+    failed_capture: dict = {}
+    unaffected_payload = build_dual_sector_selection(
+        trade_date=as_of,
+        trading_days=days,
+        concept_series=concepts,
+        industry_series=industries,
+        benchmark=bench,
+        concept_members=c_members,
+        industry_members=i_members,
+        stock_bars_by_code=stock_bars,
+        config=Config(breadth_coverage_threshold=0.8, weight_distortion_min_vol_up_ratio=0.0),
+        pit_status="pit_exact",
+        snapshot_capture=failed_capture,
+    )
+    assert unaffected_payload["candidate_stocks"] == payload["candidate_stocks"]
+    assert failed_capture["reason"] == "capture_failed:RuntimeError"
+    assert failed_capture["rows"] == []
 
     # Must reject intraday report_status
     with pytest.raises(ValueError, match="盘中必须隔离"):

@@ -14,7 +14,8 @@
 | **热点生命周期与统一单表报告** | 确定性状态机（启动/发酵/高潮/分歧/退潮/未知，含分歧再发酵与首日未知处理）、同源收盘一致性校验、基础观察/启动信号/10 日阶段轨迹单表合并展示 | 已完成 | `services/lifecycle.py`, `services/hotspots.py`, `services/hotspot_validation.py`, `services/rotation_report.py` |
 | **M1：点时成分股与真实广度底座** | DuckDB 点时成分股快照（`sector_members`）、全市场个股日线（`stock_daily`）、主板/双创/北交所/ST 精确涨跌停识别、板块真实内部广度聚合（`sector_breadth_daily`） | 已完成 | `storage/schema.sql`, `storage/repository.py`, `services/breadth.py`, `services/members_sync.py` |
 | **M2：双板块共振与强势股观察池** | 概念热度 `concept_heat_v1` 与行业强度 `industry_strength_v1` 分轨评分、权重失真门禁、Jaccard 聚类去重、四象限共振与生命周期协同、板块内强势股 Layer-1 筛选、CLI 与报告单表集成 | 已完成 | `services/dual_scoring.py`, `services/clustering.py`, `services/resonance.py`, `services/stock_selector.py`, `cli.py` |
-| **M3：交易触发与 V0–V5 消融回测** | 个股缩量回踩/结构突破可插拔触发器、T+1/涨跌停/停牌/滑点执行约束、V0–V5 消融对照与分市场环境评估 | 待实施 | 计划见 `.omx/plans/dual-sector-resonance-stock-selection.md` |
+| **M3-A：每日选股验证** | 全量收盘快照、未来收益追踪和同形态对照 | 已接入，样本积累中 | [实施与验收](.omx/plans/m3-a-selection-tracking.md) |
+| **M3-B/C/D：交易触发与 V0–V5 消融回测** | 个股缩量回踩/结构突破可插拔触发器、T+1/涨跌停/停牌/滑点执行约束、V0–V5 消融对照与分市场环境评估 | 待实施 | 计划见 `.omx/plans/dual-sector-resonance-stock-selection.md` |
 
 ---
 
@@ -85,6 +86,14 @@ python -m sector_rotation.services.rotation_runner
 - **交易日 15:00–16:00**：收盘待确认窗口，保留最近有效盘中或盘后报告。
 - **交易日 16:00 后（盘后）**：缺少当日完整 `pit_exact` 盘后报告时，自动串行执行 `benchmark-sync`（沪深 300）、`members-sync`（当日尚未同步时）与板块采集，原子发布 HTML、`*-hotspots.json`、`*-selection.json` 及 SHA256 校验元数据；刷新失败自动保留上一份有效报告。
 - 默认输出：`reports/sector-rotation-latest.html`（及同名 `.json`、`-hotspots.json`、`-selection.json`）。
+
+#### M3-A 每日快照和选股有效性回顾
+
+沿用上述轮动命令。收盘通过校验后，DuckDB 在 `selection_run` 和 `selection_snapshot` 保存可选股票、排除原因、量价形态、象限、截断前排名和实际展示标记。只有正式发布的首个合格批次进入当日统计。相同输入重跑复用批次，修订批次留档。旧 Top50、静态成分股回放和外部选股 JSON 不作正式样本。
+
+后续收盘按交易日更新 T+1、3、5、10 的前复权收益、窗口最大有利及不利变动和基准收益。查询 `selection_outcome_latest` 可获得各版本中的最新标签，百分数字段 5 表示 5%。停牌、缺行情、复权不足及未到期分别处理。无可用样本时不补零。
+
+HTML 的「选股有效性回顾」和同批次 `reports/sector-rotation-latest-selection-review.json` 展示最近 60 个已确认收盘批次。主指标为同日同形态双强组与未共振组的 5 日平均收益差。先按双强有效人数加权各形态差值，再对有配对的日期等权。盘中复用已发布回顾。快照异常时查看命令输出和元数据中的 `selection_tracking`，原报告仍可发布。
 
 ### 3.2 离线基于已有原始批次生成报告
 
@@ -173,9 +182,9 @@ python -m sector_rotation.benchmarks.p0_performance
 ## 6. 项目文档索引
 
 - **规划与实施文档**：
-  - `.omx/plans/dual-sector-resonance-stock-selection.md`：双板块共振选股与 V0–V5 消融回测计划（M1/M2 已落地，M3 待实施）
-  - `.omx/plans/m3-ablation-validation.md`：M3 每日候选追踪、权重与阈值验证、交易回测及独立留出期验收（待实施）
-  - [M3-A 每日候选快照与选股有效性验证](.omx/plans/m3-a-selection-tracking.md)（P0，待实施）
+  - `.omx/plans/dual-sector-resonance-stock-selection.md`：双板块共振选股与 V0–V5 消融回测计划（M3-A 已接入，M3-B/C/D 待实施）
+  - `.omx/plans/m3-ablation-validation.md`：M3 每日候选追踪、权重与阈值验证、交易回测及独立留出期验收（分阶段实施）
+  - [M3-A 每日候选快照与选股有效性验证](.omx/plans/m3-a-selection-tracking.md)（P0，已接入）
   - `.omx/plans/sector-hotspots-lifecycle.md`：热点候选榜与生命周期追踪方案（已落地）
   - `.omx/plans/easy-tdx-sector-rotation.md`、`sector_rotation_plan.md`：早期系统与 TDX 轮动设计文档
 - **探测与验证报告**：

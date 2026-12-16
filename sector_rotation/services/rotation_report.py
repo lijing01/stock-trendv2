@@ -851,6 +851,138 @@ def _render_single_selection_view(
     )
 
 
+def _fmt_review_pct(value: Any, digits: int = 2) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):+.{digits}f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _render_selection_review(selection: Mapping[str, Any]) -> str:
+    tracking = selection.get("selection_tracking")
+    review = selection.get("selection_review")
+    status_html = ""
+    if isinstance(tracking, Mapping):
+        status = str(tracking.get("status") or "unknown")
+        labels = {
+            "staged": "本次完整候选快照已登记",
+            "published": "本次完整候选快照已发布",
+            "skipped": "本次完整候选快照未登记",
+            "error": "本次完整候选快照登记失败",
+            "read_only": "本页仅读取既有验证结果",
+        }
+        label = labels.get(status, "候选快照状态未知")
+        row_count = tracking.get("row_count")
+        run_id = str(tracking.get("run_id") or "")
+        details = []
+        if row_count is not None:
+            details.append(f"{int(row_count)} 只")
+        if run_id:
+            details.append(f"批次 {run_id[:12]}")
+        if tracking.get("reason"):
+            details.append(str(tracking["reason"]))
+        css = "notice" if status in ("staged", "published", "read_only") else "warn-box"
+        suffix = f" · {' · '.join(details)}" if details else ""
+        status_html = (
+            f'<div class="{css}"><b>M3-A 每日候选快照</b>'
+            f"{escape(label + suffix)}</div>"
+        )
+
+    if not isinstance(review, Mapping):
+        return status_html
+
+    review_status = str(review.get("status") or "unavailable")
+    horizons = list(review.get("horizons") or [])
+    if not horizons:
+        reason = str(review.get("reason") or "尚无成熟的未来收益样本")
+        return status_html + (
+            '<section class="selection-review" id="selection-effectiveness">'
+            '<div class="hs-head"><h2>选股有效性回顾（M3-A）</h2></div>'
+            f'<div class="notice"><b>数据积累中</b>{escape(reason)}。'
+            "待 T+1、T+3、T+5、T+10 样本成熟后自动展示，仅作研究观察。</div>"
+            "</section>"
+        )
+
+    comparison = []
+    for key, metrics in horizons[0].get("groups", {}).items():
+        cells = []
+        for item in horizons:
+            group = item["groups"][key]
+            missing = group["expected_count"] - group["valid_count"] - group["suspended_count"] - group["delisted_count"]
+            cells.append(
+                f"<td>{_fmt_review_pct(group['mean_return_pct'])}"
+                f"<small class='sub'>有效 {group['valid_count']} · 待到期 {group['pending_count']}"
+                f" · 停牌 {group['suspended_count']} · 退市 {group['delisted_count']} · 缺失 {missing}</small></td>"
+            )
+        comparison.append(f"<tr><td>{escape(metrics['label'])}</td>{''.join(cells)}</tr>")
+    headers = "".join(f"<th>T+{int(item['horizon'])}</th>" for item in horizons)
+    benchmark = "".join(f"<td>{_fmt_review_pct(item.get('benchmark_mean_pct'))}</td>" for item in horizons)
+    rows_html = []
+    for item in horizons:
+        horizon = int(item.get("horizon") or 0)
+        groups = item.get("groups") or {}
+        dual = groups.get("dual_resonance") or {}
+        top10 = groups.get("top10") or {}
+        paired = item.get("paired_effect") or {}
+        ranking = item.get("ranking_effect") or {}
+        concentration = item.get("concentration") or {}
+        expected = int(dual.get("expected_count") or 0)
+        valid = int(dual.get("valid_count") or 0)
+        coverage = dual.get("coverage")
+        coverage_text = f"{float(coverage) * 100:.1f}%" if coverage is not None else "—"
+        win_rate = dual.get("benchmark_win_rate")
+        win_text = f"{float(win_rate) * 100:.1f}%" if win_rate is not None else "—"
+        cluster_share = concentration.get("mean_max_cluster_share")
+        cluster_text = f"{float(cluster_share) * 100:.1f}%" if cluster_share is not None else "—"
+        rows_html.append(
+            "<tr>"
+            f"<td><b>T+{horizon}</b></td>"
+            f"<td>{valid}/{expected}<small class=\"sub\">覆盖 {coverage_text} · 空池 {int(dual.get('empty_pool_days') or 0)}日</small></td>"
+            f"<td>{_fmt_review_pct(dual.get('mean_return_pct'))}"
+            f"<small class=\"sub\">中位 {_fmt_review_pct(dual.get('median_return_pct'))}</small></td>"
+            f"<td>{_fmt_review_pct(dual.get('mean_excess_pct'))}"
+            f"<small class=\"sub\">跑赢 {win_text}</small></td>"
+            f"<td>{_fmt_review_pct(dual.get('mean_mfe_pct'))} / {_fmt_review_pct(dual.get('mean_mae_pct'))}</td>"
+            f"<td>{_fmt_review_pct(paired.get('mean_difference_pct'))}"
+            f"<small class=\"sub\">{int(paired.get('valid_days') or 0)} 日 · 未配对 {int(paired.get('unpaired_day_patterns') or 0)}</small></td>"
+            f"<td>{_fmt_review_pct(top10.get('mean_return_pct'))}"
+            f"<small class=\"sub\">首尾10差 {_fmt_review_pct(ranking.get('mean_top_bottom_difference_pct'))} · {int(ranking.get('valid_days') or 0)}日</small></td>"
+            f"<td>{cluster_text}</td>"
+            "</tr>"
+        )
+
+    sample_start = str(review.get("sample_start") or "—")
+    sample_end = str(review.get("sample_end") or "—")
+    run_count = int(review.get("run_count") or 0)
+    window_days = int(review.get("window_trading_days") or 60)
+    collecting = (
+        '<div class="notice"><b>样本仍在积累</b>当前结果只用于流程核对。'
+        "重叠收益窗口及同热点股票具有相关性，不能视为独立样本。</div>"
+        if review_status == "collecting"
+        else ""
+    )
+    return status_html + (
+        '<section class="selection-review" id="selection-effectiveness">'
+        '<div class="hs-head"><h2>选股有效性回顾（M3-A）</h2></div>'
+        f'<div class="hs-summary"><span><b>样本区间</b> {escape(sample_start)} 至 {escape(sample_end)}</span>'
+        f'<span><b>正式收盘批次</b> {run_count}</span>'
+        f'<span><b>统计窗口</b> 最近 {window_days} 个有快照交易日</span>'
+        '<span><b>主指标</b> 同日同形态双强相对未共振的 5 日收益差</span></div>'
+        f"{collecting}"
+        '<div class="table-wrap"><table class="hs-table selection-review-table"><thead><tr>'
+        "<th>期限</th><th>双强有效/应有</th><th>双强收益</th><th>相对基准</th>"
+        "<th>MFE / MAE</th><th>配对主指标</th><th>Top10收益</th><th>最大热点占比</th>"
+        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>'
+        '<details><summary>各组平均收益与样本覆盖</summary><div class="table-wrap"><table class="hs-table">'
+        f'<thead><tr><th>组别</th>{headers}</tr></thead><tbody><tr><td>宽基基准（日等权）</td>{benchmark}</tr>'
+        f'{"".join(comparison)}</tbody></table></div></details>'
+        f'<p class="research-note">{escape(str(review.get("research_note") or "研究观察，不构成买卖建议。"))}</p>'
+        "</section>"
+    )
+
+
 def _render_selection_section(
     selection: Mapping[str, Any],
     *,
@@ -911,6 +1043,7 @@ def _render_selection_section(
             f"{pills_html}</div>"
             f"{views_html}"
             "</section>"
+            + _render_selection_review(selection)
         )
 
     # Pure close payload (post-close report, or legacy close payload passed directly into intraday render_report)
@@ -922,6 +1055,7 @@ def _render_selection_section(
         '<div class="hs-head"><h2>双板块共振簇 &amp; 强势候选股观察池（研究观察）</h2></div>'
         f"{pane}"
         "</section>"
+        + _render_selection_review(selection)
     )
 
 
@@ -1367,6 +1501,9 @@ thead em{{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px
 .rg-bar-strong{{background:#d43d3d}} .rg-bar-mid{{background:#d97706}} .rg-bar-weak{{background:#16865a}} .rg-bar-muted{{background:#cbd5e1}}
 .rg-fb{{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:8px 12px;font-size:12px;margin-bottom:6px}}
 .rg-details{{margin-top:4px}}
+.selection-review{{margin-top:26px;padding-top:18px;border-top:2px solid var(--line)}}
+.selection-review-table{{min-width:1120px}} .selection-review-table td .sub{{display:block}}
+.research-note{{margin:4px 2px 0;color:var(--muted);font-size:12px}}
 tr.hidden{{display:none}}
 footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:900px){{.rg-grid{{grid-template-columns:repeat(2,1fr)}}}} @media(max-width:700px){{main{{padding:20px 12px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><main>

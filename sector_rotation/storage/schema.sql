@@ -28,3 +28,30 @@ CREATE TABLE IF NOT EXISTS index_daily (source VARCHAR NOT NULL, index_code VARC
 CREATE INDEX IF NOT EXISTS index_daily_date_idx ON index_daily(source, trade_date, index_code);
 CREATE TABLE IF NOT EXISTS market_capital_daily (source VARCHAR NOT NULL, trade_date DATE NOT NULL, main_net_amount DOUBLE, main_buy_net_amount DOUBLE, total_amount DOUBLE, covered_stocks INTEGER, non_zero_stocks INTEGER, server_update_date DATE, server_update_time VARCHAR, fetched_at TIMESTAMPTZ NOT NULL, available_at TIMESTAMPTZ, status VARCHAR NOT NULL, PRIMARY KEY(source, trade_date));
 CREATE TABLE IF NOT EXISTS market_regime_daily (source VARCHAR NOT NULL, trade_date DATE NOT NULL, model_version VARCHAR NOT NULL, total_score DOUBLE, regime_label VARCHAR, advice VARCHAR, index_trend_score DOUBLE, volume_score DOUBLE, breadth_score DOUBLE, zt_emotion_score DOUBLE, capital_score DOUBLE, raw_observations JSON, zt_feedback JSON, available_at TIMESTAMPTZ, data_status VARCHAR, PRIMARY KEY(source, trade_date, model_version));
+
+CREATE TABLE IF NOT EXISTS selection_run (
+    run_id VARCHAR PRIMARY KEY, source VARCHAR NOT NULL, trade_date DATE NOT NULL,
+    known_at TIMESTAMPTZ, input_digest VARCHAR, code_digest VARCHAR, parameters JSON,
+    provenance JSON, status VARCHAR NOT NULL DEFAULT 'staged',
+    report_sha256 VARCHAR, published_at TIMESTAMPTZ, is_primary BOOLEAN DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS selection_snapshot (
+    run_id VARCHAR, stock_code VARCHAR, tradable BOOLEAN, passed BOOLEAN,
+    pattern VARCHAR, quadrant VARCHAR, pool_rank INTEGER, displayed BOOLEAN,
+    cluster_id VARCHAR, composite_score DOUBLE, details JSON,
+    PRIMARY KEY(run_id, stock_code)
+);
+CREATE TABLE IF NOT EXISTS selection_outcome (
+    run_id VARCHAR NOT NULL, stock_code VARCHAR NOT NULL, horizon INTEGER NOT NULL,
+    target_date DATE, status VARCHAR NOT NULL, return_pct DOUBLE, mfe_pct DOUBLE,
+    mae_pct DOUBLE, benchmark_pct DOUBLE, reason VARCHAR, price_summary JSON,
+    label_version INTEGER NOT NULL, computed_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(run_id, stock_code, horizon, label_version)
+);
+CREATE OR REPLACE VIEW selection_outcome_latest AS
+SELECT * EXCLUDE (version_rank) FROM (
+    SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY run_id, stock_code, horizon ORDER BY label_version DESC
+    ) AS version_rank
+    FROM selection_outcome
+) WHERE version_rank = 1;

@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..config import Config
 from .calendar import SHANGHAI, trading_dates
+from .selection_tracking import prepare_tracking, publication
 from .data_validation import (
     build_run_validation_report,
     validate_catalog_drift,
@@ -104,6 +105,13 @@ def valid_cached_report(
         except OSError:
             return None
         if sel_digest != selection_sha256:
+            return None
+    review_path = metadata.get("review_path")
+    if review_path:
+        try:
+            if hashlib.sha256(Path(review_path).read_bytes()).hexdigest() != metadata.get("review_sha256"):
+                return None
+        except OSError:
             return None
     regime_path = metadata.get("regime_path")
     regime_sha256 = metadata.get("regime_sha256")
@@ -488,6 +496,7 @@ def _build_selection(
     benchmark_market: int = 1,
     preloaded_close_series: Mapping[str, list[Any]] | None = None,
     preloaded_live_series: Mapping[str, list[Any]] | None = None,
+    snapshot_capture: dict | None = None,
 ) -> dict[str, Any] | None:
     if preloaded_close_series is None:
         if raw_dir is None or not (raw_dir / "catalog_GN.json").is_file() or not (raw_dir / "catalog_HY.json").is_file():
@@ -513,6 +522,7 @@ def _build_selection(
         benchmark_market=benchmark_market,
         preloaded_close_series=preloaded_close_series,
         preloaded_live_series=preloaded_live_series,
+        snapshot_capture=snapshot_capture,
     )
 
 
@@ -1021,6 +1031,13 @@ def run(
     calendar_values = sorted(set(calendar if calendar is not None else trading_dates()))
     decision = decide(now, calendar_values, output, metadata_path)
 
+    previous = _valid_any_cached_report(output, metadata_path)
+    if previous and previous.get("selection_tracking", {}).get("run_id"):
+        try:
+            publication(db_path or Path(cfg.db_path), previous, confirm=True)
+        except Exception as exc:
+            print(f"上次快照确认失败：{exc}", file=sys.stderr)
+
     if decision.action == "reuse" and decision.report_status == "close" and auto_sync_close:
         cached_meta = _read_metadata(metadata_path) or {}
         if cached_meta.get("selection_pit_status") != "pit_exact" and decision.target_date == now.date():
@@ -1044,11 +1061,13 @@ def run(
 
     stamp = now.strftime("%Y%m%d-%H%M%S-%f")
     probe_dir = data_root / f"tdx-report-{stamp}"
-    old_valid = _valid_any_cached_report(output, metadata_path) is not None
+    old_valid = previous is not None
     resolved_hotspots_output = hotspots_output or output.with_name(f"{output.stem}-hotspots.json")
     resolved_close_hotspots = close_hotspots_path or output.with_name(f"{output.stem}-hotspots-close.json")
     resolved_selection_output = selection_output or output.with_name(f"{output.stem}-selection.json")
     resolved_close_selection = close_selection_path or output.with_name(f"{output.stem}-selection-close.json")
+    review_path = output.with_name(f"{output.stem}-selection-review.json")
+    capture = {}
     resolved_regime_output = output.with_name(f"{output.stem}-regime.json")
     resolved_close_regime = output.with_name(f"{output.stem}-regime-close.json")
 
@@ -1404,6 +1423,7 @@ def run(
                 benchmark_market=benchmark_market,
                 preloaded_close_series=close_series_by_type,
                 preloaded_live_series=live_series_by_type,
+                snapshot_capture=capture if decision.report_status == "close" else None,
             )
             catalog_drift_check = validate_catalog_drift_from_maps(
                 curr_catalogs,
@@ -1542,6 +1562,26 @@ def run(
                     "advice": market_regime.get("advice"),
                 }
 
+        tracking = {}
+        review = {}
+        render_selection = selection
+        if use_duckdb and selection is not None:
+            if decision.report_status == "close":
+                try:
+                    tracking, review = prepare_tracking(
+                        effective_db_path, capture, selection, day=decision.target_date,
+                        known_at=finished_at, batch=probe_dir,
+                        benchmark=effective_benchmark_path or DEFAULT_BENCHMARK_CSV,
+                        calendar=calendar_values,
+                    )
+                except Exception as exc:
+                    tracking = {"status": "error", "reason": f"快照未写入：{exc}"}
+            else:
+                tracking = {"status": "read_only", "reason": "盘中仅展示已确认收盘回顾"}
+                if previous and previous.get("review_path") == str(review_path):
+                    review = _read_metadata(review_path) or {}
+            render_selection = dict(selection, selection_tracking=tracking, selection_review=review)
+
         render_kwargs: dict[str, Any] = {}
         if render_series_by_type is not None:
             render_kwargs["preloaded_series_by_type"] = render_series_by_type
@@ -1577,7 +1617,7 @@ def run(
                 decision.report_status,
                 summary,
                 hotspots,
-                selection,
+                render_selection,
                 **render_kwargs,
             )
         html_bytes = html.encode("utf-8")
@@ -1603,6 +1643,18 @@ def run(
         if effective_db_path is not None:
             metadata["db_path"] = str(effective_db_path)
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
+        if tracking:
+            metadata["selection_tracking"] = tracking
+            if decision.report_status == "close" and tracking.get("run_id"):
+                try:
+                    publication(effective_db_path, metadata, confirm=False)
+                except Exception as exc:
+                    tracking.update(status="error", reason=f"快照关联失败：{exc}")
+                    tracking.pop("run_id")
+            review_bytes = json.dumps(review, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            metadata["review_path"] = str(review_path)
+            metadata["review_sha256"] = hashlib.sha256(review_bytes).hexdigest()
+            publish_files.append((review_path, review_bytes))
         if hotspots is not None:
             hotspots_bytes = json.dumps(hotspots, ensure_ascii=False, indent=2).encode("utf-8")
             metadata["hotspots_path"] = str(resolved_hotspots_output)
@@ -1637,6 +1689,12 @@ def run(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
         _publish_bundle(publish_files)
+        if tracking.get("run_id"):
+            try:
+                publication(effective_db_path, metadata, confirm=True)
+                tracking["status"] = "published"
+            except Exception as exc:
+                tracking["reason"] = f"快照待确认：{exc}"
 
         cleaned_dirs: list[str] = []
         try:
@@ -1668,6 +1726,9 @@ def run(
             "validation_path": str(validation_path),
             "data_validation": data_validation["summary"],
         }
+        if tracking:
+            result["selection_tracking"] = tracking
+            result["review_path"] = str(review_path)
         if cleaned_dirs:
             result["cleaned_raw_dirs"] = cleaned_dirs
         if sector_sync_info is not None:
