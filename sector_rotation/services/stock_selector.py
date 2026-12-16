@@ -761,6 +761,126 @@ def _build_lifecycles_for_group(
     return result
 
 
+def _populate_snapshot_capture(
+    capture: dict[str, Any],
+    *,
+    trade_date: date,
+    trading_days: Sequence[date],
+    source: str,
+    report_status: str,
+    pit_status: str,
+    minimum_history: int,
+    concept_members: Mapping[str, Sequence[str]],
+    industry_members: Mapping[str, Sequence[str]],
+    stock_bars: Mapping[str, Sequence[StockDailyBar]],
+    concept_breadth: Mapping[str, SectorBreadth],
+    industry_breadth: Mapping[str, SectorBreadth],
+    stock_screens: Mapping[str, StockScreenResult],
+    stock_resonance: Mapping[str, Any],
+    ranked_pool: Sequence[tuple[Any, StockScreenResult]],
+    maximum_candidates: int,
+) -> None:
+    """Freeze the complete M3-A universe without affecting report generation."""
+    capture_reasons: list[str] = []
+    if report_status != "close":
+        capture_reasons.append("report_status_not_close")
+    if pit_status != "pit_exact":
+        capture_reasons.append("pit_status_not_exact")
+    if not concept_members or not industry_members:
+        capture_reasons.append("members_missing")
+    if len([day for day in trading_days if day <= trade_date]) < minimum_history:
+        capture_reasons.append("stock_history_not_warmed_up")
+    if set(concept_members) - set(concept_breadth):
+        capture_reasons.append("concept_breadth_incomplete")
+    if set(industry_members) - set(industry_breadth):
+        capture_reasons.append("industry_breadth_incomplete")
+    breadth_rows = [*concept_breadth.values(), *industry_breadth.values()]
+    if not breadth_rows:
+        capture_reasons.append("breadth_missing")
+    elif any(
+        item.source != source
+        or item.trade_date != trade_date
+        or item.pit_status != "pit_exact"
+        for item in breadth_rows
+    ):
+        capture_reasons.append("breadth_source_or_pit_mismatch")
+
+    concept_codes = {
+        str(code) for members in concept_members.values() for code in members
+    }
+    industry_codes = {
+        str(code) for members in industry_members.values() for code in members
+    }
+    universe = sorted(concept_codes | industry_codes | set(stock_bars))
+    pool_rank = {
+        resonance.stock_code: rank
+        for rank, (resonance, _screen) in enumerate(ranked_pool, 1)
+    }
+    displayed = {
+        resonance.stock_code for resonance, _screen in ranked_pool[:maximum_candidates]
+    }
+
+    rows: list[dict[str, Any]] = []
+    for code in universe:
+        screen = stock_screens.get(code)
+        resonance = stock_resonance.get(code)
+        series = stock_bars.get(code, ())
+        today = next((bar for bar in reversed(series) if bar.trade_date == trade_date), None)
+        membership_source = []
+        if code in concept_codes:
+            membership_source.append("concept")
+        if code in industry_codes:
+            membership_source.append("industry")
+        if code in stock_bars:
+            membership_source.append("stock_bars")
+        rows.append({
+            "stock_code": code,
+            "tradable": screen.tradable if screen is not None else False,
+            "passed": screen.passed if screen is not None else False,
+            "pattern": screen.pattern_type if screen is not None else "unknown",
+            "quadrant": resonance.quadrant if resonance is not None else "unknown",
+            "pool_rank": pool_rank.get(code),
+            "displayed": code in displayed,
+            "cluster_id": resonance.cluster_id if resonance is not None else None,
+            "composite_score": (
+                round(resonance.composite_score, 2)
+                if resonance is not None and resonance.composite_score is not None
+                else None
+            ),
+            "details": {
+                "membership_source": membership_source,
+                "raw_state": {
+                    "has_today_bar": today is not None,
+                    "is_suspended": (
+                        bool(
+                            today.is_suspended
+                            or _finite_pos(today.close) is None
+                            or _finite_pos(today.volume) is None
+                        )
+                        if today is not None
+                        else None
+                    ),
+                    "declared_suspended": today.is_suspended if today is not None else None,
+                    "is_st": today.is_st if today is not None else None,
+                    "qfq_available": today.qfq_close is not None if today is not None else None,
+                },
+                "screen": screen.to_dict() if screen is not None else None,
+                "resonance": resonance.to_dict() if resonance is not None else None,
+            },
+        })
+
+    capture.clear()
+    capture.update({
+        "eligible": not capture_reasons,
+        "reason": ",".join(capture_reasons) if capture_reasons else None,
+        "trade_date": trade_date.isoformat(),
+        "source": source,
+        "pit_status": pit_status,
+        "report_status": report_status,
+        "rows": rows,
+    })
+
+
 def build_dual_sector_selection(
     *,
     trade_date: date,
@@ -784,6 +904,7 @@ def build_dual_sector_selection(
     concept_model: ConceptModelVersion | None = None,
     industry_model: IndustryModelVersion | None = None,
     source: str = "tdx",
+    snapshot_capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the full M1+M2 dual-sector resonance & Layer-1 strong stock selection pipeline.
 
@@ -1087,6 +1208,40 @@ def build_dual_sector_selection(
         intraday_meta=intraday_meta,
     )
 
+    if snapshot_capture is not None:
+        try:
+            _populate_snapshot_capture(
+                snapshot_capture,
+                trade_date=trade_date,
+                trading_days=calendar,
+                source=source,
+                report_status=report_status,
+                pit_status=pit_status,
+                minimum_history=cfg.stock_min_listing_bars,
+                concept_members=c_members,
+                industry_members=i_members,
+                stock_bars=stocks_map,
+                concept_breadth=concept_breadth or {},
+                industry_breadth=industry_breadth or {},
+                stock_screens=stock_screens,
+                stock_resonance=resonance.stocks,
+                ranked_pool=resonance_pool_rows,
+                maximum_candidates=cfg.stock_max_candidates,
+            )
+        except Exception as exc:
+            # Snapshot tracking is supplementary.  A malformed capture must not
+            # suppress an otherwise valid rotation report.
+            snapshot_capture.clear()
+            snapshot_capture.update({
+                "eligible": False,
+                "reason": f"capture_failed:{type(exc).__name__}",
+                "trade_date": trade_date.isoformat(),
+                "source": source,
+                "pit_status": pit_status,
+                "report_status": report_status,
+                "rows": [],
+            })
+
     payload_out: dict[str, Any] = {
         "schema_version": 1,
         "trade_date": trade_date.isoformat(),
@@ -1266,6 +1421,7 @@ def resolve_selection_for_report(
     benchmark_market: int = 1,
     preloaded_close_series: Mapping[str, list[SectorSeries]] | None = None,
     preloaded_live_series: Mapping[str, list[SectorSeries]] | None = None,
+    snapshot_capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build or load dual-sector selection payload for HTML report embedding.
 
@@ -1278,6 +1434,13 @@ def resolve_selection_for_report(
     from .hotspots import load_benchmark_csv, load_tdx_probe_series
 
     cfg = config or Config()
+    if snapshot_capture is not None:
+        snapshot_capture.clear()
+        snapshot_capture.update({
+            "eligible": False,
+            "reason": "selection_not_built_from_close_inputs",
+            "rows": [],
+        })
     calendar = sorted(set(trading_days))
     close_day = (
         as_of
@@ -1444,6 +1607,7 @@ def resolve_selection_for_report(
             known_at=known_at,
             report_status="close",
             source=source,
+            snapshot_capture=snapshot_capture,
         )
         if pit_status == "missing_pit_members":
             payload["readiness_note"] = (
