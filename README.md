@@ -174,6 +174,8 @@ python -m sector_rotation.benchmarks.p0_performance
 
 - **规划与实施文档**：
   - `.omx/plans/dual-sector-resonance-stock-selection.md`：双板块共振选股与 V0–V5 消融回测计划（M1/M2 已落地，M3 待实施）
+  - `.omx/plans/m3-ablation-validation.md`：M3 每日候选追踪、权重与阈值验证、交易回测及独立留出期验收（待实施）
+  - [M3-A 每日候选快照与选股有效性验证](.omx/plans/m3-a-selection-tracking.md)（P0，待实施）
   - `.omx/plans/sector-hotspots-lifecycle.md`：热点候选榜与生命周期追踪方案（已落地）
   - `.omx/plans/easy-tdx-sector-rotation.md`、`sector_rotation_plan.md`：早期系统与 TDX 轮动设计文档
 - **探测与验证报告**：
