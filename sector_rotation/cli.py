@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select', 'regime'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select', 'regime', 'sector-capital'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -69,6 +69,18 @@ def main(argv=None):
             p.add_argument('--persist', action='store_true', help='将已收盘确认评分持久化写入 market_regime_daily')
             p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
             p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
+        if command == 'sector-capital':
+            p.add_argument('--mode', choices=['close', 'intraday'], default='close', help='close=收盘历史，intraday=盘中实时聚合')
+            p.add_argument('--date', type=date.fromisoformat, default=datetime.now(SHANGHAI).date(), help='交易日（YYYY-MM-DD）')
+            p.add_argument('--type', choices=['industry', 'concept', 'all'], default='all', help='板块类型')
+            p.add_argument('--db', type=Path, help='可选；指定 DuckDB 数据库路径（默认使用 Config.db_path）')
+            p.add_argument('--known-at', type=datetime.fromisoformat, default=datetime.now(SHANGHAI), help='PIT 信息截止时间（含时区）')
+            p.add_argument('--top', type=int, default=15, help='每类输出净流入前 N 板块（默认 15）')
+            p.add_argument('--persist', action='store_true', help='close 写入 sector_capital_daily（配合 --judge 同步写入 sector_capital_role_daily）；intraday 写入 sector_capital_intraday')
+            p.add_argument('--live', action='store_true', help='实时拉取全A行情聚合（intraday 默认实时）')
+            p.add_argument('--judge', action='store_true', help='运行 M4-2 五类角色、实时发酵/升温/资金先行与演化标签判定并输出规则证据')
+            p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
+            p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
     args = parser.parse_args(argv)
     if args.command == 'probe':
         from .providers.probe import probe
@@ -106,9 +118,12 @@ def main(argv=None):
             raise SystemExit(str(exc)) from exc
     cfg.prepare()
     db_path = str(args.db) if getattr(args, 'db', None) is not None else cfg.db_path
-    if args.command in ('rank', 'heat', 'select', 'regime') and not Path(db_path).exists():
+    if args.command in ('rank', 'heat', 'select', 'regime', 'sector-capital') and not Path(db_path).exists():
         raise SystemExit('数据库不存在，请先同步数据')
-    read_only = args.command in ('rank', 'select') or (args.command == 'regime' and not getattr(args, 'persist', False))
+    read_only = (
+        args.command in ('rank', 'select')
+        or (args.command in ('regime', 'sector-capital') and not getattr(args, 'persist', False))
+    )
     repo = SectorRepository(db_path, read_only=read_only)
     try:
         if args.command == 'rank':
@@ -124,6 +139,8 @@ def main(argv=None):
             _run_select(repo, args, cfg, parser)
         elif args.command == 'regime':
             _run_regime(repo, args, cfg)
+        elif args.command == 'sector-capital':
+            _run_sector_capital(repo, args, cfg)
         elif args.command == 'sync':
             calendar = trading_dates()
             dates = selected_dates(calendar, args.end, args.days, args.start)
@@ -566,5 +583,188 @@ def _run_regime(repo, args, cfg):
         f"观察提示: {payload['advice']}",
     ]
     print('\n'.join(lines))
+
+
+def _run_sector_capital(repo, args, cfg):
+    from .services.intraday_selection import fetch_intraday_market_snapshot
+    from .services.sector_capital import (
+        SECTOR_TYPES,
+        build_intraday_sector_capital_snapshot,
+        sync_sector_capital_close_snapshot,
+    )
+    from .services.sector_capital_judge import (
+        ROLE_LABELS,
+        ROLE_PRIORITY,
+        SIGNAL_CAPITAL_LEADING,
+        SIGNAL_FERMENTING,
+        SIGNAL_WARMING,
+        evaluate_close_sector_capital_judgment,
+        evaluate_intraday_sector_capital_judgment,
+    )
+
+    known_at = _aware_datetime(args.known_at, 'known-at')
+    req_types = SECTOR_TYPES if args.type == 'all' else (args.type,)
+    run_judge = bool(getattr(args, 'judge', False))
+
+    if args.mode == 'intraday':
+        snap = fetch_intraday_market_snapshot(trade_date=args.date, now=known_at)
+        batch = build_intraday_sector_capital_snapshot(
+            repo,
+            snap,
+            trade_date=args.date,
+            source=args.source,
+            as_of=known_at,
+            config=cfg,
+            persist_intraday=bool(args.persist),
+        )
+        if run_judge:
+            judged = evaluate_intraday_sector_capital_judgment(
+                repo,
+                batch,
+                stock_quotes=snap.stock_quotes,
+                source=args.source,
+                as_of=known_at,
+                config=cfg,
+            )
+            payload = judged.to_dict(top_n=args.top)
+        else:
+            payload = batch.to_dict(top_n=args.top)
+    elif run_judge and not args.live and (
+        not args.persist
+        or any(
+            repo.sector_capital_on_date(args.source, stype, args.date, as_of=known_at)
+            for stype in SECTOR_TYPES
+        )
+    ):
+        judged, role_persist = evaluate_close_sector_capital_judgment(
+            repo,
+            trade_date=args.date,
+            source=args.source,
+            as_of=known_at,
+            config=cfg,
+            persist=bool(args.persist),
+        )
+        if judged is None:
+            raise SystemExit(f"未能生成收盘板块角色判定：{role_persist.get('reason')}")
+        payload = judged.to_dict(top_n=args.top)
+        if args.persist:
+            payload['role_persist_result'] = role_persist
+    elif args.persist or args.live:
+        batch, persist_res = sync_sector_capital_close_snapshot(
+            repo,
+            trade_date=args.date,
+            now=known_at,
+            source=args.source,
+            config=cfg,
+            persist=bool(args.persist),
+        )
+        if batch is None:
+            raise SystemExit(f"未能生成收盘板块资金：{persist_res.get('reason')}")
+        if run_judge:
+            judged, role_persist = evaluate_close_sector_capital_judgment(
+                repo,
+                trade_date=args.date,
+                batch=batch,
+                source=args.source,
+                as_of=known_at,
+                config=cfg,
+                persist=bool(args.persist),
+            )
+            payload = judged.to_dict(top_n=args.top) if judged is not None else batch.to_dict(top_n=args.top)
+            payload['role_persist_result'] = role_persist
+        else:
+            payload = batch.to_dict(top_n=args.top)
+        payload['persist_result'] = persist_res
+    else:
+        types_payload = {}
+        for stype in req_types:
+            rows = repo.sector_capital_on_date(args.source, stype, args.date, as_of=known_at)
+            types_payload[stype] = {
+                'sector_count': len(rows),
+                'sectors': rows[:args.top],
+            }
+        payload = {
+            'source': args.source,
+            'trade_date': args.date.isoformat(),
+            'mode': 'close',
+            'types': types_payload,
+        }
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding='utf-8')
+    if args.as_json:
+        print(text)
+        return
+    if run_judge:
+        for stype in req_types:
+            tinfo = (payload.get('types') or {}).get(stype) or {}
+            rc = tinfo.get('role_counts') or {}
+            sc = tinfo.get('signal_counts') or {}
+            role_summary = ' | '.join(
+                f"{ROLE_LABELS[r]}:{rc.get(r, 0)}" for r in ROLE_PRIORITY
+            )
+            print(
+                f"=== {stype.upper()} 判定 ({payload.get('trade_date')} · {payload.get('mode')}, "
+                f"共 {tinfo.get('sector_count', 0)} 个, 历史最长 {tinfo.get('history_days_max', 0)} 日) ==="
+            )
+            print(
+                f"角色分布: {role_summary} | 中性观察:{rc.get('neutral_watch', 0)} "
+                f"(冲突消解:{tinfo.get('conflict_count', 0)})"
+            )
+            print(
+                f"实时信号: 实时发酵:{sc.get(SIGNAL_FERMENTING, 0)} | "
+                f"升温潜伏:{sc.get(SIGNAL_WARMING, 0)} | "
+                f"资金先行:{sc.get(SIGNAL_CAPITAL_LEADING, 0)}"
+            )
+            for idx, s in enumerate((tinfo.get('sectors') or [])[:args.top], 1):
+                m = s.get('metrics') or {}
+                mn = m.get('main_net_amount_yi')
+                eq = m.get('equal_weight_pct')
+                ur = m.get('up_ratio')
+                tags = ','.join(s.get('evolution_tag_labels') or [])
+                sigs = [
+                    lbl
+                    for flag, lbl in (
+                        (s.get('fermenting'), '发酵'),
+                        (s.get('warming'), '升温'),
+                        (s.get('capital_leading'), '先行'),
+                    )
+                    if flag
+                ]
+                extra = []
+                if tags:
+                    extra.append(f"演化:{tags}")
+                if sigs:
+                    extra.append(f"信号:{'/'.join(sigs)}")
+                if s.get('conflict_resolved'):
+                    extra.append(f"兼:{'/'.join(s.get('secondary_role_labels') or [])}")
+                extra_s = f" [{' | '.join(extra)}]" if extra else ''
+                print(
+                    f"{idx:>2}. [{s.get('role_label')}] {s.get('sector_name')}({s.get('sector_id')}) "
+                    f"净额:{f'{mn:+.2f}亿' if mn is not None else '—'} "
+                    f"均涨:{f'{eq:+.2f}%' if eq is not None else '—'} "
+                    f"上涨比:{f'{ur * 100:.1f}%' if ur is not None else '—'}{extra_s}"
+                )
+        return
+    for stype in req_types:
+        tinfo = (payload.get('types') or {}).get(stype) or {}
+        print(f"=== {stype.upper()} ({payload.get('trade_date')} · {payload.get('mode')}, 共 {tinfo.get('sector_count', 0)} 个) ===")
+        for idx, s in enumerate((tinfo.get('sectors') or [])[:args.top], 1):
+            mn = s.get('main_net_amount_yi')
+            if mn is None and s.get('main_net_amount') is not None:
+                mn = round(float(s['main_net_amount']) / 1e8, 2)
+            nr = s.get('net_inflow_ratio')
+            eq = s.get('equal_weight_pct')
+            ur = s.get('up_ratio')
+            print(
+                f"{idx:>2}. {s.get('sector_name')}({s.get('sector_id')}) "
+                f"净额:{f'{mn:+.2f}亿' if mn is not None else '—'} "
+                f"净占比:{f'{nr * 100:+.2f}%' if nr is not None else '—'} "
+                f"均涨:{f'{eq:+.2f}%' if eq is not None else '—'} "
+                f"上涨比:{f'{ur * 100:.1f}%' if ur is not None else '—'}"
+            )
+
 
 if __name__ == '__main__': main()

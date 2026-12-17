@@ -853,14 +853,17 @@ def _ensure_market_capital_snapshot(
     config: Config,
     source: str = "tdx",
 ) -> dict[str, Any] | None:
-    """Backfill today's post-close full-A capital snapshot (~1.6s) when members-sync was reused."""
+    """Backfill today's post-close full-A market + sector capital (~1.6s) when members-sync was reused."""
     from ..storage.repository import SectorRepository
     from .members_sync import sync_market_capital_snapshot
 
     repo = SectorRepository(db_path, read_only=False)
     try:
         existing = repo.market_capital_on_date(source, trade_date, as_of=now)
-        if existing is not None and existing.get("main_net_amount") is not None:
+        has_market_cap = existing is not None and existing.get("main_net_amount") is not None
+        has_hy_cap = bool(repo.sector_capital_on_date(source, "industry", trade_date, as_of=now))
+        has_gn_cap = bool(repo.sector_capital_on_date(source, "concept", trade_date, as_of=now))
+        if has_market_cap and has_hy_cap and has_gn_cap:
             return {"written": False, "reason": "already_present"}
         return sync_market_capital_snapshot(
             repo,
@@ -871,6 +874,84 @@ def _ensure_market_capital_snapshot(
         )
     except Exception as exc:
         return {"written": False, "reason": f"error:{type(exc).__name__}:{exc}"}
+    finally:
+        repo.close()
+
+
+def _build_sector_capital_summary(
+    *,
+    db_path: Path | None,
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    intraday_snapshot: Any | None = None,
+    source: str = "tdx",
+) -> dict[str, Any] | None:
+    """Build read-only sector capital + M4-2 judgment summary for close (DB) or intraday (shared snapshot)."""
+    if db_path is None or not db_path.is_file():
+        return None
+    from ..storage.repository import SectorRepository
+    from .sector_capital import build_intraday_sector_capital_snapshot
+    from .sector_capital_judge import (
+        evaluate_close_sector_capital_judgment,
+        evaluate_intraday_sector_capital_judgment,
+    )
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        if report_status == "intraday":
+            if intraday_snapshot is None:
+                return None
+            batch = build_intraday_sector_capital_snapshot(
+                repo,
+                intraday_snapshot,
+                trade_date=target_date,
+                source=source,
+                as_of=finished_at,
+                config=config,
+                persist_intraday=False,
+            )
+            judged = evaluate_intraday_sector_capital_judgment(
+                repo,
+                batch,
+                stock_quotes=getattr(intraday_snapshot, "stock_quotes", None),
+                source=source,
+                as_of=finished_at,
+                config=config,
+            )
+            return {
+                "mode": "intraday",
+                "trade_date": target_date.isoformat(),
+                "pit_members_date": batch.pit_members_date.isoformat() if batch.pit_members_date else None,
+                "pit_status": batch.pit_status,
+                "session_phase": batch.session_phase,
+                "industry_sectors": len(batch.by_type.get("industry") or ()),
+                "concept_sectors": len(batch.by_type.get("concept") or ()),
+                "full_a_main_net_yi": batch.market_benchmark.to_dict().get("full_a_main_net_yi"),
+                "judgment": judged.summary_dict(),
+            }
+        hy_rows = repo.sector_capital_on_date(source, "industry", target_date, as_of=finished_at)
+        gn_rows = repo.sector_capital_on_date(source, "concept", target_date, as_of=finished_at)
+        if not hy_rows and not gn_rows:
+            return None
+        judged, _ = evaluate_close_sector_capital_judgment(
+            repo,
+            trade_date=target_date,
+            source=source,
+            as_of=finished_at,
+            config=config,
+            persist=False,
+        )
+        return {
+            "mode": "close",
+            "trade_date": target_date.isoformat(),
+            "industry_sectors": len(hy_rows),
+            "concept_sectors": len(gn_rows),
+            "judgment": judged.summary_dict() if judged is not None else None,
+        }
+    except Exception:
+        return None
     finally:
         repo.close()
 
@@ -1523,6 +1604,14 @@ def run(
                 and benchmark_sync_info.get("index_rows_written") is not None
             ),
         )
+        sector_capital_summary = _build_sector_capital_summary(
+            db_path=effective_db_path,
+            target_date=decision.target_date,
+            report_status=decision.report_status,
+            finished_at=finished_at,
+            config=cfg,
+            intraday_snapshot=intraday_snap_for_regime,
+        )
 
         validation_checks: list[dict[str, Any]] = [catalog_drift_check]
         if members_sync_validation is not None:
@@ -1642,6 +1731,8 @@ def run(
         }
         if effective_db_path is not None:
             metadata["db_path"] = str(effective_db_path)
+        if sector_capital_summary is not None:
+            metadata["sector_capital_summary"] = sector_capital_summary
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
         if tracking:
             metadata["selection_tracking"] = tracking

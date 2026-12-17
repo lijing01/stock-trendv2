@@ -463,16 +463,16 @@ def summarize_market_capital_quotes(records: Sequence[Mapping[str, Any]]) -> dic
     }
 
 
-def _fetch_market_quote_snapshot(
+def _fetch_market_quote_snapshot_with_records(
     holder: _ClientHolder,
     *,
     retries: int,
     backoff_base: float,
     sleep_fn: Callable[[float], None],
-) -> tuple[dict[str, float], dict[str, Any] | None]:
-    """Fetch full A-share quote pre_close & capital flow in one ~1.6s batch."""
+) -> tuple[dict[str, float], dict[str, Any] | None, list[dict[str, Any]]]:
+    """Fetch full A-share quote pre_close, capital flow, and raw records in one ~1.6s batch."""
     if not callable(getattr(holder.client, "get_stock_quotes_list", None)):
-        return {}, None
+        return {}, None, []
     try:
         try:
             from easy_tdx.mac.enums import Category
@@ -525,9 +525,26 @@ def _fetch_market_quote_snapshot(
             if code and pre_val is not None:
                 result[code] = pre_val
         capital_snap = summarize_market_capital_quotes(records)
-        return result, capital_snap
+        return result, capital_snap, records
     except Exception:
-        return {}, None
+        return {}, None, []
+
+
+def _fetch_market_quote_snapshot(
+    holder: _ClientHolder,
+    *,
+    retries: int,
+    backoff_base: float,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, float], dict[str, Any] | None]:
+    """Fetch full A-share quote pre_close & capital flow in one ~1.6s batch."""
+    pre_map, capital_snap, _ = _fetch_market_quote_snapshot_with_records(
+        holder,
+        retries=retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+    return pre_map, capital_snap
 
 
 def _fetch_market_pre_close(
@@ -570,7 +587,7 @@ def sync_market_capital_snapshot(
         owns_client=owns_client,
     )
     try:
-        _, cap = _fetch_market_quote_snapshot(
+        _, cap, records = _fetch_market_quote_snapshot_with_records(
             holder,
             retries=max(1, cfg.tdx_request_retries),
             backoff_base=cfg.tdx_retry_backoff,
@@ -617,7 +634,28 @@ def sync_market_capital_snapshot(
     }
     if hasattr(repo, "upsert_market_capital_daily"):
         repo.upsert_market_capital_daily(row)
-    return {
+
+    sector_cap_res: dict[str, Any] | None = None
+    if (
+        records
+        and hasattr(repo, "upsert_sector_capital_daily")
+        and hasattr(repo, "sector_members_on_date")
+    ):
+        try:
+            from .sector_capital import sync_sector_capital_close_snapshot
+
+            _, sector_cap_res = sync_sector_capital_close_snapshot(
+                repo,
+                trade_date=trade_date,
+                now=current,
+                source=source,
+                quote_records=records,
+                config=cfg,
+            )
+        except Exception as exc:
+            sector_cap_res = {"written": False, "reason": f"error:{type(exc).__name__}:{exc}"}
+
+    out = {
         "written": True,
         "trade_date": trade_date.isoformat(),
         "main_net_amount_yi": round(float(cap["main_net_amount"]) / 1e8, 2),
@@ -627,6 +665,9 @@ def sync_market_capital_snapshot(
         "server_update_date": upd_date.isoformat() if upd_date else None,
         "server_update_time": cap.get("server_update_time"),
     }
+    if sector_cap_res is not None:
+        out["sector_capital"] = sector_cap_res
+    return out
 
 
 def _detect_incremental_ex_rights(
@@ -907,12 +948,15 @@ def sync_members_and_stocks(
         # On current trading day's post-close sync, grab exact exchange pre_close & capital flow in ~1.6s
         market_pre_close: dict[str, float] = {}
         capital_snapshot: dict[str, Any] | None = None
+        market_quote_records: list[dict[str, Any]] = []
         if trade_date == started_at.date():
-            market_pre_close, capital_snapshot = _fetch_market_quote_snapshot(
-                holder,
-                retries=eff_retries,
-                backoff_base=eff_backoff,
-                sleep_fn=sleep_fn,
+            market_pre_close, capital_snapshot, market_quote_records = (
+                _fetch_market_quote_snapshot_with_records(
+                    holder,
+                    retries=eff_retries,
+                    backoff_base=eff_backoff,
+                    sleep_fn=sleep_fn,
+                )
             )
 
         stock_bars_by_code: dict[str, list[StockDailyBar]] = {}
@@ -1172,6 +1216,30 @@ def sync_members_and_stocks(
                     "reason": "server_update_date_mismatch" if not date_ok else "coverage_below_threshold",
                     "server_update_date": upd_date.isoformat() if upd_date else None,
                     "coverage_ratio": round(cov_ratio, 4),
+                }
+
+        if (
+            market_quote_records
+            and is_final_date(trade_date, started_at)
+            and hasattr(repo, "upsert_sector_capital_daily")
+        ):
+            try:
+                from .sector_capital import sync_sector_capital_close_snapshot
+
+                _, sc_res = sync_sector_capital_close_snapshot(
+                    repo,
+                    trade_date=trade_date,
+                    now=_shanghai(now),
+                    source=source,
+                    quote_records=market_quote_records,
+                    members_by_type=members_by_type_sector,
+                    config=cfg,
+                )
+                summary["sector_capital"] = sc_res
+            except Exception as exc:
+                summary["sector_capital"] = {
+                    "written": False,
+                    "reason": f"error:{type(exc).__name__}:{exc}",
                 }
     finally:
         if owns_client:

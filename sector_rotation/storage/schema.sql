@@ -28,6 +28,58 @@ CREATE TABLE IF NOT EXISTS index_daily (source VARCHAR NOT NULL, index_code VARC
 CREATE INDEX IF NOT EXISTS index_daily_date_idx ON index_daily(source, trade_date, index_code);
 CREATE TABLE IF NOT EXISTS market_capital_daily (source VARCHAR NOT NULL, trade_date DATE NOT NULL, main_net_amount DOUBLE, main_buy_net_amount DOUBLE, total_amount DOUBLE, covered_stocks INTEGER, non_zero_stocks INTEGER, server_update_date DATE, server_update_time VARCHAR, fetched_at TIMESTAMPTZ NOT NULL, available_at TIMESTAMPTZ, status VARCHAR NOT NULL, PRIMARY KEY(source, trade_date));
 CREATE TABLE IF NOT EXISTS market_regime_daily (source VARCHAR NOT NULL, trade_date DATE NOT NULL, model_version VARCHAR NOT NULL, total_score DOUBLE, regime_label VARCHAR, advice VARCHAR, index_trend_score DOUBLE, volume_score DOUBLE, breadth_score DOUBLE, zt_emotion_score DOUBLE, capital_score DOUBLE, raw_observations JSON, zt_feedback JSON, available_at TIMESTAMPTZ, data_status VARCHAR, PRIMARY KEY(source, trade_date, model_version));
+CREATE TABLE IF NOT EXISTS sector_capital_daily (
+    source VARCHAR NOT NULL, sector_type VARCHAR NOT NULL, sector_id VARCHAR NOT NULL,
+    trade_date DATE NOT NULL, sector_name VARCHAR NOT NULL,
+    member_count INTEGER, quoted_count INTEGER, active_count INTEGER, suspended_count INTEGER,
+    quote_coverage DOUBLE, capital_valid_count INTEGER, capital_non_zero_count INTEGER,
+    capital_unavailable_bse_count INTEGER, capital_coverage DOUBLE,
+    main_net_amount DOUBLE, same_scope_amount DOUBLE, total_active_amount DOUBLE, net_inflow_ratio DOUBLE,
+    equal_weight_pct DOUBLE, relative_strength_pct DOUBLE,
+    up_count INTEGER, down_count INTEGER, flat_count INTEGER, up_ratio DOUBLE,
+    limit_up_count INTEGER, limit_up_density DOUBLE,
+    capital_inflow_breadth DOUBLE, top3_positive_concentration DOUBLE,
+    leaders JSON, overlap_info JSON,
+    server_update_date DATE, server_update_time VARCHAR,
+    fetched_at TIMESTAMPTZ NOT NULL, available_at TIMESTAMPTZ,
+    pit_status VARCHAR, status VARCHAR NOT NULL,
+    PRIMARY KEY(source, sector_type, sector_id, trade_date)
+);
+CREATE INDEX IF NOT EXISTS sector_capital_daily_date_idx ON sector_capital_daily(source, sector_type, trade_date);
+CREATE TABLE IF NOT EXISTS sector_capital_intraday (
+    source VARCHAR NOT NULL, sector_type VARCHAR NOT NULL, sector_id VARCHAR NOT NULL,
+    trade_date DATE NOT NULL, snapshot_id VARCHAR NOT NULL, sector_name VARCHAR NOT NULL,
+    captured_at TIMESTAMPTZ NOT NULL, session_phase VARCHAR,
+    member_count INTEGER, quoted_count INTEGER, active_count INTEGER, suspended_count INTEGER,
+    quote_coverage DOUBLE, capital_valid_count INTEGER, capital_non_zero_count INTEGER,
+    capital_unavailable_bse_count INTEGER, capital_coverage DOUBLE,
+    main_net_amount DOUBLE, same_scope_amount DOUBLE, total_active_amount DOUBLE, net_inflow_ratio DOUBLE,
+    equal_weight_pct DOUBLE, relative_strength_pct DOUBLE,
+    up_count INTEGER, down_count INTEGER, flat_count INTEGER, up_ratio DOUBLE,
+    limit_up_count INTEGER, limit_up_density DOUBLE,
+    capital_inflow_breadth DOUBLE, top3_positive_concentration DOUBLE,
+    delta_main_net_amount DOUBLE, delta_net_inflow_ratio DOUBLE, delta_relative_strength_pct DOUBLE,
+    delta_snapshot_id VARCHAR, delta_seconds DOUBLE, delta_status VARCHAR,
+    leaders JSON, overlap_info JSON,
+    server_update_date DATE, server_update_time VARCHAR,
+    pit_members_date DATE, pit_status VARCHAR,
+    PRIMARY KEY(source, sector_type, sector_id, trade_date, snapshot_id)
+);
+CREATE INDEX IF NOT EXISTS sector_capital_intraday_idx ON sector_capital_intraday(source, sector_type, trade_date, captured_at);
+CREATE TABLE IF NOT EXISTS sector_capital_role_daily (
+    source VARCHAR NOT NULL, sector_type VARCHAR NOT NULL, sector_id VARCHAR NOT NULL,
+    trade_date DATE NOT NULL, model_version VARCHAR NOT NULL, sector_name VARCHAR NOT NULL,
+    role VARCHAR NOT NULL, role_label VARCHAR NOT NULL,
+    matched_roles JSON, conflict_resolved BOOLEAN,
+    evolution_tags JSON, history_days INTEGER, history_status VARCHAR,
+    fermenting BOOLEAN, warming BOOLEAN, capital_leading BOOLEAN,
+    capital_strength_score DOUBLE, capital_strength_rank INTEGER, capital_strength_top_pct DOUBLE,
+    outflow_strength_rank INTEGER, outflow_strength_top_pct DOUBLE,
+    role_evidence JSON, signal_evidence JSON, data_status VARCHAR,
+    computed_at TIMESTAMPTZ NOT NULL, available_at TIMESTAMPTZ,
+    PRIMARY KEY(source, sector_type, sector_id, trade_date, model_version)
+);
+CREATE INDEX IF NOT EXISTS sector_capital_role_daily_date_idx ON sector_capital_role_daily(source, sector_type, trade_date, model_version);
 
 CREATE TABLE IF NOT EXISTS selection_run (
     run_id VARCHAR PRIMARY KEY, source VARCHAR NOT NULL, trade_date DATE NOT NULL,

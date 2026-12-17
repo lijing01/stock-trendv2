@@ -90,6 +90,45 @@ class Config:
     regime_capital_min_coverage: float = float(os.getenv('REGIME_CAPITAL_MIN_COVERAGE', '0.80'))
     validation_max_market_amount_warn_diff: float = float(os.getenv('VALIDATION_MAX_MARKET_AMOUNT_WARN_DIFF', '0.02'))
     validation_max_market_amount_block_diff: float = float(os.getenv('VALIDATION_MAX_MARKET_AMOUNT_BLOCK_DIFF', '0.10'))
+    # M4 sector capital foundation defaults (sector-capital-monitor-plan.md)
+    sector_capital_min_coverage: float = float(os.getenv('SECTOR_CAPITAL_MIN_COVERAGE', '0.80'))
+    sector_capital_quote_min_coverage: float = float(os.getenv('SECTOR_CAPITAL_QUOTE_MIN_COVERAGE', '0.90'))
+    sector_capital_bse_isolate_zero: bool = _env_bool('SECTOR_CAPITAL_BSE_ISOLATE_ZERO', True)
+    sector_capital_overlap_jaccard: float = float(os.getenv('SECTOR_CAPITAL_OVERLAP_JACCARD', '0.30'))
+    # M4-2 sector capital roles & real-time signal defaults (research_unverified_defaults)
+    role_history_window_days: int = int(os.getenv('SECTOR_ROLE_HISTORY_WINDOW_DAYS', '5'))
+    role_mainline_capital_top_pct: float = float(os.getenv('SECTOR_ROLE_MAINLINE_CAP_TOP_PCT', '0.20'))
+    role_mainline_min_gain_pct: float = float(os.getenv('SECTOR_ROLE_MAINLINE_MIN_GAIN_PCT', '0.50'))
+    role_mainline_min_up_ratio: float = float(os.getenv('SECTOR_ROLE_MAINLINE_MIN_UP_RATIO', '0.55'))
+    role_mainline_leader_min_gain_pct: float = float(os.getenv('SECTOR_ROLE_MAINLINE_LEADER_GAIN_PCT', '5.0'))
+    role_relay_capital_top_pct: float = float(os.getenv('SECTOR_ROLE_RELAY_CAP_TOP_PCT', '0.30'))
+    role_relay_min_inflow_days: int = int(os.getenv('SECTOR_ROLE_RELAY_MIN_INFLOW_DAYS', '2'))
+    role_relay_min_rs_pct: float = float(os.getenv('SECTOR_ROLE_RELAY_MIN_RS_PCT', '0.0'))
+    role_relay_leader_min_gain_pct: float = float(os.getenv('SECTOR_ROLE_RELAY_LEADER_GAIN_PCT', '3.0'))
+    role_ebbing_max_gain_pct: float = float(os.getenv('SECTOR_ROLE_EBBING_MAX_GAIN_PCT', '0.50'))
+    role_ebbing_max_up_ratio: float = float(os.getenv('SECTOR_ROLE_EBBING_MAX_UP_RATIO', '0.50'))
+    role_ebbing_weaken_ratio: float = float(os.getenv('SECTOR_ROLE_EBBING_WEAKEN_RATIO', '0.50'))
+    role_crash_outflow_top_pct: float = float(os.getenv('SECTOR_ROLE_CRASH_OUTFLOW_TOP_PCT', '0.20'))
+    role_crash_min_drop_pct: float = float(os.getenv('SECTOR_ROLE_CRASH_MIN_DROP_PCT', '2.0'))
+    role_crash_max_up_ratio: float = float(os.getenv('SECTOR_ROLE_CRASH_MAX_UP_RATIO', '0.25'))
+    role_crash_leader_drop_pct: float = float(os.getenv('SECTOR_ROLE_CRASH_LEADER_DROP_PCT', '3.0'))
+    role_repair_min_gain_pct: float = float(os.getenv('SECTOR_ROLE_REPAIR_MIN_GAIN_PCT', '0.0'))
+    role_repair_min_up_ratio: float = float(os.getenv('SECTOR_ROLE_REPAIR_MIN_UP_RATIO', '0.50'))
+    role_repair_min_ratio_rebound: float = float(os.getenv('SECTOR_ROLE_REPAIR_MIN_RATIO_REBOUND', '0.01'))
+    role_repair_outflow_shrink_ratio: float = float(os.getenv('SECTOR_ROLE_REPAIR_OUTFLOW_SHRINK_RATIO', '0.70'))
+    signal_ferment_min_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_FERMENT_MIN_GAIN_PCT', '2.0'))
+    signal_ferment_min_up_ratio: float = float(os.getenv('SECTOR_SIGNAL_FERMENT_MIN_UP_RATIO', '0.70'))
+    signal_ferment_leader_min_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_FERMENT_LEADER_GAIN_PCT', '7.0'))
+    signal_warming_min_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_WARMING_MIN_GAIN_PCT', '0.60'))
+    signal_warming_max_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_WARMING_MAX_GAIN_PCT', '2.0'))
+    signal_warming_min_up_ratio: float = float(os.getenv('SECTOR_SIGNAL_WARMING_MIN_UP_RATIO', '0.55'))
+    signal_warming_min_delta_rs_pct: float = float(os.getenv('SECTOR_SIGNAL_WARMING_MIN_DELTA_RS_PCT', '0.0'))
+    signal_capital_lead_min_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MIN_GAIN_PCT', '-0.50'))
+    signal_capital_lead_max_gain_pct: float = float(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MAX_GAIN_PCT', '0.60'))
+    signal_capital_lead_top_pct: float = float(os.getenv('SECTOR_SIGNAL_CAP_LEAD_TOP_PCT', '0.25'))
+    signal_capital_lead_max_top3_conc: float = float(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MAX_TOP3_CONC', '0.75'))
+    signal_capital_lead_min_close_days: int = int(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MIN_CLOSE_DAYS', '2'))
+    signal_capital_lead_min_intraday_deltas: int = int(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MIN_INTRADAY_DELTAS', '1'))
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -171,5 +210,51 @@ class Config:
             "regime_zt_mode": self.regime_zt_mode,
             "regime_min_history_days": self.regime_min_history_days,
             "regime_capital_min_coverage": self.regime_capital_min_coverage,
+            "defaults_status": "research_unverified_defaults",
+        }
+
+    def sector_capital_parameters(self) -> dict:
+        return {
+            "sector_capital_min_coverage": self.sector_capital_min_coverage,
+            "sector_capital_quote_min_coverage": self.sector_capital_quote_min_coverage,
+            "sector_capital_bse_isolate_zero": self.sector_capital_bse_isolate_zero,
+            "sector_capital_overlap_jaccard": self.sector_capital_overlap_jaccard,
+        }
+
+    def sector_capital_judge_parameters(self) -> dict:
+        return {
+            "role_history_window_days": self.role_history_window_days,
+            "role_mainline_capital_top_pct": self.role_mainline_capital_top_pct,
+            "role_mainline_min_gain_pct": self.role_mainline_min_gain_pct,
+            "role_mainline_min_up_ratio": self.role_mainline_min_up_ratio,
+            "role_mainline_leader_min_gain_pct": self.role_mainline_leader_min_gain_pct,
+            "role_relay_capital_top_pct": self.role_relay_capital_top_pct,
+            "role_relay_min_inflow_days": self.role_relay_min_inflow_days,
+            "role_relay_min_rs_pct": self.role_relay_min_rs_pct,
+            "role_relay_leader_min_gain_pct": self.role_relay_leader_min_gain_pct,
+            "role_ebbing_max_gain_pct": self.role_ebbing_max_gain_pct,
+            "role_ebbing_max_up_ratio": self.role_ebbing_max_up_ratio,
+            "role_ebbing_weaken_ratio": self.role_ebbing_weaken_ratio,
+            "role_crash_outflow_top_pct": self.role_crash_outflow_top_pct,
+            "role_crash_min_drop_pct": self.role_crash_min_drop_pct,
+            "role_crash_max_up_ratio": self.role_crash_max_up_ratio,
+            "role_crash_leader_drop_pct": self.role_crash_leader_drop_pct,
+            "role_repair_min_gain_pct": self.role_repair_min_gain_pct,
+            "role_repair_min_up_ratio": self.role_repair_min_up_ratio,
+            "role_repair_min_ratio_rebound": self.role_repair_min_ratio_rebound,
+            "role_repair_outflow_shrink_ratio": self.role_repair_outflow_shrink_ratio,
+            "signal_ferment_min_gain_pct": self.signal_ferment_min_gain_pct,
+            "signal_ferment_min_up_ratio": self.signal_ferment_min_up_ratio,
+            "signal_ferment_leader_min_gain_pct": self.signal_ferment_leader_min_gain_pct,
+            "signal_warming_min_gain_pct": self.signal_warming_min_gain_pct,
+            "signal_warming_max_gain_pct": self.signal_warming_max_gain_pct,
+            "signal_warming_min_up_ratio": self.signal_warming_min_up_ratio,
+            "signal_warming_min_delta_rs_pct": self.signal_warming_min_delta_rs_pct,
+            "signal_capital_lead_min_gain_pct": self.signal_capital_lead_min_gain_pct,
+            "signal_capital_lead_max_gain_pct": self.signal_capital_lead_max_gain_pct,
+            "signal_capital_lead_top_pct": self.signal_capital_lead_top_pct,
+            "signal_capital_lead_max_top3_conc": self.signal_capital_lead_max_top3_conc,
+            "signal_capital_lead_min_close_days": self.signal_capital_lead_min_close_days,
+            "signal_capital_lead_min_intraday_deltas": self.signal_capital_lead_min_intraday_deltas,
             "defaults_status": "research_unverified_defaults",
         }

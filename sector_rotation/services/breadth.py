@@ -123,13 +123,13 @@ def infer_price_limit_ratio(
     """Return A-share daily price limit ratio by board & ST status.
 
     Rules aligned with China A-share exchanges:
-    - ChiNext (300/301) & STAR (688/689): 20%
+    - ChiNext (300/301/302, i.e. prefix 30) & STAR (688/689): 20%
     - BSE (market == 2 or prefix 8/4/920): 30%
     - Main board ST / *ST: 5%
     - Main board regular: 10%
     """
     code = str(stock_code).strip()
-    if code.startswith(("300", "301", "688", "689")):
+    if code.startswith(("30", "688", "689")):
         return 0.20
     if market == 2 or code.startswith(("8", "4", "920")):
         return 0.30

@@ -1087,3 +1087,699 @@ class SectorRepository:
             'top': items[:5],
             'bottom': list(reversed(items[-3:])) if len(items) >= 3 else list(reversed(items)),
         }
+
+    def latest_pit_members_date(self, source, sector_type, *, on_or_before=None, as_of=None):
+        """Return latest trade_date present in sector_members on/before date honoring as_of."""
+        cols = self._table_columns('sector_members')
+        if not {'trade_date', 'available_at'} <= cols:
+            return None
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        row = self.db.execute(
+            '''SELECT MAX(trade_date) FROM sector_members
+               WHERE source=? AND sector_type=? AND trade_date IS NOT NULL
+                 AND (? IS NULL OR trade_date <= ?)
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))''',
+            [source, sector_type, on_or_before, on_or_before, cutoff, cutoff],
+        ).fetchone()
+        if not row or row[0] is None:
+            return None
+        return row[0].date() if hasattr(row[0], 'date') else row[0]
+
+    @staticmethod
+    def _decode_json_col(value):
+        if value is None:
+            return None
+        if isinstance(value, (dict, list)):
+            return value
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return None
+
+    def upsert_sector_capital_daily(self, rows):
+        """Atomically replace confirmed close sector capital rows per (source, sector_type, trade_date)."""
+        values = []
+        for row in rows:
+            fetched_at = self._ensure_aware(row['fetched_at'], 'fetched_at')
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            leaders = row.get('leaders')
+            overlap = row.get('overlap_info')
+            values.append([
+                row['source'],
+                row['sector_type'],
+                str(row['sector_id']),
+                row['trade_date'],
+                str(row.get('sector_name') or row['sector_id']),
+                row.get('member_count'),
+                row.get('quoted_count'),
+                row.get('active_count'),
+                row.get('suspended_count'),
+                row.get('quote_coverage'),
+                row.get('capital_valid_count'),
+                row.get('capital_non_zero_count'),
+                row.get('capital_unavailable_bse_count'),
+                row.get('capital_coverage'),
+                row.get('main_net_amount'),
+                row.get('same_scope_amount'),
+                row.get('total_active_amount'),
+                row.get('net_inflow_ratio'),
+                row.get('equal_weight_pct'),
+                row.get('relative_strength_pct'),
+                row.get('up_count'),
+                row.get('down_count'),
+                row.get('flat_count'),
+                row.get('up_ratio'),
+                row.get('limit_up_count'),
+                row.get('limit_up_density'),
+                row.get('capital_inflow_breadth'),
+                row.get('top3_positive_concentration'),
+                json.dumps(leaders, ensure_ascii=False) if leaders is not None else None,
+                json.dumps(overlap, ensure_ascii=False) if overlap is not None else None,
+                row.get('server_update_date'),
+                row.get('server_update_time'),
+                fetched_at,
+                available_at,
+                row.get('pit_status', 'pit_exact'),
+                row.get('status', 'final'),
+            ])
+        if not values:
+            return 0
+        groups = sorted({(r[0], r[1], r[3]) for r in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_capital_daily
+                   WHERE source=? AND sector_type=? AND trade_date=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_capital_daily (
+                     source, sector_type, sector_id, trade_date, sector_name,
+                     member_count, quoted_count, active_count, suspended_count,
+                     quote_coverage, capital_valid_count, capital_non_zero_count,
+                     capital_unavailable_bse_count, capital_coverage,
+                     main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                     equal_weight_pct, relative_strength_pct,
+                     up_count, down_count, flat_count, up_ratio,
+                     limit_up_count, limit_up_density,
+                     capital_inflow_breadth, top3_positive_concentration,
+                     leaders, overlap_info,
+                     server_update_date, server_update_time,
+                     fetched_at, available_at, pit_status, status
+                   ) VALUES (
+                     ?,?,?,?,?,
+                     ?,?,?,?,
+                     ?,?,?,?,?,
+                     ?,?,?,?,
+                     ?,?,
+                     ?,?,?,?,
+                     ?,?,
+                     ?,?,
+                     ?,?,
+                     ?,?,
+                     ?,?,?,?
+                   )''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def _decode_sector_capital_daily_row(self, row):
+        td = row[3].date() if hasattr(row[3], 'date') else row[3]
+        upd_d = row[30].date() if hasattr(row[30], 'date') else row[30]
+        return {
+            'source': row[0],
+            'sector_type': row[1],
+            'sector_id': str(row[2]),
+            'trade_date': td,
+            'sector_name': str(row[4]),
+            'member_count': int(row[5]) if row[5] is not None else None,
+            'quoted_count': int(row[6]) if row[6] is not None else None,
+            'active_count': int(row[7]) if row[7] is not None else None,
+            'suspended_count': int(row[8]) if row[8] is not None else None,
+            'quote_coverage': float(row[9]) if row[9] is not None else None,
+            'capital_valid_count': int(row[10]) if row[10] is not None else None,
+            'capital_non_zero_count': int(row[11]) if row[11] is not None else None,
+            'capital_unavailable_bse_count': int(row[12]) if row[12] is not None else None,
+            'capital_coverage': float(row[13]) if row[13] is not None else None,
+            'main_net_amount': float(row[14]) if row[14] is not None else None,
+            'same_scope_amount': float(row[15]) if row[15] is not None else None,
+            'total_active_amount': float(row[16]) if row[16] is not None else None,
+            'net_inflow_ratio': float(row[17]) if row[17] is not None else None,
+            'equal_weight_pct': float(row[18]) if row[18] is not None else None,
+            'relative_strength_pct': float(row[19]) if row[19] is not None else None,
+            'up_count': int(row[20]) if row[20] is not None else None,
+            'down_count': int(row[21]) if row[21] is not None else None,
+            'flat_count': int(row[22]) if row[22] is not None else None,
+            'up_ratio': float(row[23]) if row[23] is not None else None,
+            'limit_up_count': int(row[24]) if row[24] is not None else None,
+            'limit_up_density': float(row[25]) if row[25] is not None else None,
+            'capital_inflow_breadth': float(row[26]) if row[26] is not None else None,
+            'top3_positive_concentration': float(row[27]) if row[27] is not None else None,
+            'leaders': self._decode_json_col(row[28]),
+            'overlap_info': self._decode_json_col(row[29]),
+            'server_update_date': upd_d,
+            'server_update_time': row[31],
+            'fetched_at': row[32],
+            'available_at': row[33],
+            'pit_status': row[34],
+            'status': row[35],
+        }
+
+    def sector_capital_on_date(self, source, sector_type, trade_date, *, as_of=None):
+        """Load confirmed close sector capital rows for one trade_date honoring as_of."""
+        if not self._table_columns('sector_capital_daily'):
+            return []
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        rows = self.db.execute(
+            '''SELECT source, sector_type, sector_id, trade_date, sector_name,
+                 member_count, quoted_count, active_count, suspended_count,
+                 quote_coverage, capital_valid_count, capital_non_zero_count,
+                 capital_unavailable_bse_count, capital_coverage,
+                 main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                 equal_weight_pct, relative_strength_pct,
+                 up_count, down_count, flat_count, up_ratio,
+                 limit_up_count, limit_up_density,
+                 capital_inflow_breadth, top3_positive_concentration,
+                 leaders, overlap_info,
+                 server_update_date, server_update_time,
+                 fetched_at, available_at, pit_status, status
+               FROM sector_capital_daily
+               WHERE source=? AND sector_type=? AND trade_date=? AND status='final'
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+               ORDER BY main_net_amount DESC NULLS LAST, sector_id''',
+            [source, sector_type, trade_date, cutoff, cutoff],
+        ).fetchall()
+        return [self._decode_sector_capital_daily_row(r) for r in rows]
+
+    def sector_capital_history(
+        self,
+        source,
+        sector_type,
+        *,
+        end_date,
+        start_date=None,
+        sector_ids=None,
+        as_of=None,
+        limit_days=None,
+    ):
+        """Load confirmed close sector capital history ordered chronologically by (trade_date, sector_id)."""
+        if not self._table_columns('sector_capital_daily'):
+            return []
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        date_filter_dates = None
+        if limit_days is not None:
+            d_rows = self.db.execute(
+                '''SELECT DISTINCT trade_date FROM sector_capital_daily
+                   WHERE source=? AND sector_type=? AND status='final'
+                     AND trade_date <= ?
+                     AND (? IS NULL OR trade_date >= ?)
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   ORDER BY trade_date DESC LIMIT ?''',
+                [source, sector_type, end_date, start_date, start_date, cutoff, cutoff, int(limit_days)],
+            ).fetchall()
+            date_filter_dates = [r[0].date() if hasattr(r[0], 'date') else r[0] for r in reversed(d_rows)]
+            if not date_filter_dates:
+                return []
+
+        params = [source, sector_type]
+        clauses = ["source=?", "sector_type=?", "status='final'"]
+        if date_filter_dates is not None:
+            ph = ','.join('?' for _ in date_filter_dates)
+            clauses.append(f'trade_date IN ({ph})')
+            params.extend(date_filter_dates)
+        else:
+            clauses.append('trade_date <= ?')
+            params.append(end_date)
+            if start_date is not None:
+                clauses.append('trade_date >= ?')
+                params.append(start_date)
+        if sector_ids is not None:
+            sids = sorted({str(s) for s in sector_ids})
+            if not sids:
+                return []
+            ph = ','.join('?' for _ in sids)
+            clauses.append(f'sector_id IN ({ph})')
+            params.extend(sids)
+        if cutoff is not None:
+            clauses.append('available_at IS NOT NULL AND available_at <= ?')
+            params.append(cutoff)
+
+        where_sql = ' AND '.join(clauses)
+        rows = self.db.execute(
+            f'''SELECT source, sector_type, sector_id, trade_date, sector_name,
+                  member_count, quoted_count, active_count, suspended_count,
+                  quote_coverage, capital_valid_count, capital_non_zero_count,
+                  capital_unavailable_bse_count, capital_coverage,
+                  main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                  equal_weight_pct, relative_strength_pct,
+                  up_count, down_count, flat_count, up_ratio,
+                  limit_up_count, limit_up_density,
+                  capital_inflow_breadth, top3_positive_concentration,
+                  leaders, overlap_info,
+                  server_update_date, server_update_time,
+                  fetched_at, available_at, pit_status, status
+                FROM sector_capital_daily
+                WHERE {where_sql}
+                ORDER BY trade_date ASC, sector_id ASC''',
+            params,
+        ).fetchall()
+        return [self._decode_sector_capital_daily_row(r) for r in rows]
+
+    def upsert_sector_capital_intraday(self, rows):
+        """Atomically replace one intraday sector capital snapshot batch (separate from close history)."""
+        values = []
+        for row in rows:
+            captured_at = self._ensure_aware(row['captured_at'], 'captured_at')
+            leaders = row.get('leaders')
+            overlap = row.get('overlap_info')
+            values.append([
+                row['source'],
+                row['sector_type'],
+                str(row['sector_id']),
+                row['trade_date'],
+                str(row['snapshot_id']),
+                str(row.get('sector_name') or row['sector_id']),
+                captured_at,
+                row.get('session_phase'),
+                row.get('member_count'),
+                row.get('quoted_count'),
+                row.get('active_count'),
+                row.get('suspended_count'),
+                row.get('quote_coverage'),
+                row.get('capital_valid_count'),
+                row.get('capital_non_zero_count'),
+                row.get('capital_unavailable_bse_count'),
+                row.get('capital_coverage'),
+                row.get('main_net_amount'),
+                row.get('same_scope_amount'),
+                row.get('total_active_amount'),
+                row.get('net_inflow_ratio'),
+                row.get('equal_weight_pct'),
+                row.get('relative_strength_pct'),
+                row.get('up_count'),
+                row.get('down_count'),
+                row.get('flat_count'),
+                row.get('up_ratio'),
+                row.get('limit_up_count'),
+                row.get('limit_up_density'),
+                row.get('capital_inflow_breadth'),
+                row.get('top3_positive_concentration'),
+                row.get('delta_main_net_amount'),
+                row.get('delta_net_inflow_ratio'),
+                row.get('delta_relative_strength_pct'),
+                row.get('delta_snapshot_id'),
+                row.get('delta_seconds'),
+                row.get('delta_status'),
+                json.dumps(leaders, ensure_ascii=False) if leaders is not None else None,
+                json.dumps(overlap, ensure_ascii=False) if overlap is not None else None,
+                row.get('server_update_date'),
+                row.get('server_update_time'),
+                row.get('pit_members_date'),
+                row.get('pit_status'),
+            ])
+        if not values:
+            return 0
+        groups = sorted({(r[0], r[1], r[3], r[4]) for r in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_capital_intraday
+                   WHERE source=? AND sector_type=? AND trade_date=? AND snapshot_id=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_capital_intraday (
+                     source, sector_type, sector_id, trade_date, snapshot_id, sector_name,
+                     captured_at, session_phase,
+                     member_count, quoted_count, active_count, suspended_count,
+                     quote_coverage, capital_valid_count, capital_non_zero_count,
+                     capital_unavailable_bse_count, capital_coverage,
+                     main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                     equal_weight_pct, relative_strength_pct,
+                     up_count, down_count, flat_count, up_ratio,
+                     limit_up_count, limit_up_density,
+                     capital_inflow_breadth, top3_positive_concentration,
+                     delta_main_net_amount, delta_net_inflow_ratio, delta_relative_strength_pct,
+                     delta_snapshot_id, delta_seconds, delta_status,
+                     leaders, overlap_info,
+                     server_update_date, server_update_time,
+                     pit_members_date, pit_status
+                   ) VALUES (
+                     ?,?,?,?,?,?,
+                     ?,?,
+                     ?,?,?,?,
+                     ?,?,?,?,?,
+                     ?,?,?,?,
+                     ?,?,
+                     ?,?,?,?,
+                     ?,?,
+                     ?,?,
+                     ?,?,?,
+                     ?,?,?,
+                     ?,?,
+                     ?,?,
+                     ?,?
+                   )''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def _decode_sector_capital_intraday_row(self, row):
+        td = row[3].date() if hasattr(row[3], 'date') else row[3]
+        upd_d = row[39].date() if hasattr(row[39], 'date') else row[39]
+        pit_d = row[41].date() if hasattr(row[41], 'date') else row[41]
+        return {
+            'source': row[0],
+            'sector_type': row[1],
+            'sector_id': str(row[2]),
+            'trade_date': td,
+            'snapshot_id': str(row[4]),
+            'sector_name': str(row[5]),
+            'captured_at': row[6],
+            'session_phase': row[7],
+            'member_count': int(row[8]) if row[8] is not None else None,
+            'quoted_count': int(row[9]) if row[9] is not None else None,
+            'active_count': int(row[10]) if row[10] is not None else None,
+            'suspended_count': int(row[11]) if row[11] is not None else None,
+            'quote_coverage': float(row[12]) if row[12] is not None else None,
+            'capital_valid_count': int(row[13]) if row[13] is not None else None,
+            'capital_non_zero_count': int(row[14]) if row[14] is not None else None,
+            'capital_unavailable_bse_count': int(row[15]) if row[15] is not None else None,
+            'capital_coverage': float(row[16]) if row[16] is not None else None,
+            'main_net_amount': float(row[17]) if row[17] is not None else None,
+            'same_scope_amount': float(row[18]) if row[18] is not None else None,
+            'total_active_amount': float(row[19]) if row[19] is not None else None,
+            'net_inflow_ratio': float(row[20]) if row[20] is not None else None,
+            'equal_weight_pct': float(row[21]) if row[21] is not None else None,
+            'relative_strength_pct': float(row[22]) if row[22] is not None else None,
+            'up_count': int(row[23]) if row[23] is not None else None,
+            'down_count': int(row[24]) if row[24] is not None else None,
+            'flat_count': int(row[25]) if row[25] is not None else None,
+            'up_ratio': float(row[26]) if row[26] is not None else None,
+            'limit_up_count': int(row[27]) if row[27] is not None else None,
+            'limit_up_density': float(row[28]) if row[28] is not None else None,
+            'capital_inflow_breadth': float(row[29]) if row[29] is not None else None,
+            'top3_positive_concentration': float(row[30]) if row[30] is not None else None,
+            'delta_main_net_amount': float(row[31]) if row[31] is not None else None,
+            'delta_net_inflow_ratio': float(row[32]) if row[32] is not None else None,
+            'delta_relative_strength_pct': float(row[33]) if row[33] is not None else None,
+            'delta_snapshot_id': row[34],
+            'delta_seconds': float(row[35]) if row[35] is not None else None,
+            'delta_status': row[36],
+            'leaders': self._decode_json_col(row[37]),
+            'overlap_info': self._decode_json_col(row[38]),
+            'server_update_date': upd_d,
+            'server_update_time': row[40],
+            'pit_members_date': pit_d,
+            'pit_status': row[42],
+        }
+
+    def latest_sector_capital_intraday(self, source, sector_type, trade_date, *, before_captured_at=None):
+        """Return (snapshot_id, captured_at, rows) for the latest intraday snapshot on trade_date."""
+        if not self._table_columns('sector_capital_intraday'):
+            return None, None, []
+        cutoff = self._ensure_aware(before_captured_at, 'before_captured_at')
+        meta = self.db.execute(
+            '''SELECT snapshot_id, MAX(captured_at) AS cap_at
+               FROM sector_capital_intraday
+               WHERE source=? AND sector_type=? AND trade_date=?
+                 AND (? IS NULL OR captured_at < ?)
+               GROUP BY snapshot_id
+               ORDER BY cap_at DESC, snapshot_id DESC
+               LIMIT 1''',
+            [source, sector_type, trade_date, cutoff, cutoff],
+        ).fetchone()
+        if not meta:
+            return None, None, []
+        snap_id, cap_at = str(meta[0]), meta[1]
+        rows = self.db.execute(
+            '''SELECT source, sector_type, sector_id, trade_date, snapshot_id, sector_name,
+                 captured_at, session_phase,
+                 member_count, quoted_count, active_count, suspended_count,
+                 quote_coverage, capital_valid_count, capital_non_zero_count,
+                 capital_unavailable_bse_count, capital_coverage,
+                 main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                 equal_weight_pct, relative_strength_pct,
+                 up_count, down_count, flat_count, up_ratio,
+                 limit_up_count, limit_up_density,
+                 capital_inflow_breadth, top3_positive_concentration,
+                 delta_main_net_amount, delta_net_inflow_ratio, delta_relative_strength_pct,
+                 delta_snapshot_id, delta_seconds, delta_status,
+                 leaders, overlap_info,
+                 server_update_date, server_update_time,
+                 pit_members_date, pit_status
+               FROM sector_capital_intraday
+               WHERE source=? AND sector_type=? AND trade_date=? AND snapshot_id=?
+               ORDER BY main_net_amount DESC NULLS LAST, sector_id''',
+            [source, sector_type, trade_date, snap_id],
+        ).fetchall()
+        return snap_id, cap_at, [self._decode_sector_capital_intraday_row(r) for r in rows]
+
+    def sector_capital_intraday_series(self, source, sector_type, trade_date, *, sector_id=None):
+        """Load chronological intraday sector capital series for one trade_date."""
+        if not self._table_columns('sector_capital_intraday'):
+            return []
+        params = [source, sector_type, trade_date]
+        sector_clause = ''
+        if sector_id is not None:
+            sector_clause = ' AND sector_id=?'
+            params.append(str(sector_id))
+        rows = self.db.execute(
+            f'''SELECT source, sector_type, sector_id, trade_date, snapshot_id, sector_name,
+                  captured_at, session_phase,
+                  member_count, quoted_count, active_count, suspended_count,
+                  quote_coverage, capital_valid_count, capital_non_zero_count,
+                  capital_unavailable_bse_count, capital_coverage,
+                  main_net_amount, same_scope_amount, total_active_amount, net_inflow_ratio,
+                  equal_weight_pct, relative_strength_pct,
+                  up_count, down_count, flat_count, up_ratio,
+                  limit_up_count, limit_up_density,
+                  capital_inflow_breadth, top3_positive_concentration,
+                  delta_main_net_amount, delta_net_inflow_ratio, delta_relative_strength_pct,
+                  delta_snapshot_id, delta_seconds, delta_status,
+                  leaders, overlap_info,
+                  server_update_date, server_update_time,
+                  pit_members_date, pit_status
+                FROM sector_capital_intraday
+                WHERE source=? AND sector_type=? AND trade_date=?{sector_clause}
+                ORDER BY captured_at ASC, sector_id ASC''',
+            params,
+        ).fetchall()
+        return [self._decode_sector_capital_intraday_row(r) for r in rows]
+
+    def upsert_sector_capital_role_daily(self, rows):
+        """Atomically replace confirmed daily role judgments per (source, sector_type, trade_date, model_version)."""
+        values = []
+        for row in rows:
+            computed_at = self._ensure_aware(row['computed_at'], 'computed_at')
+            available_at = self._ensure_aware(row.get('available_at'), 'available_at')
+            matched_roles = row.get('matched_roles')
+            evolution_tags = row.get('evolution_tags')
+            role_evidence = row.get('role_evidence')
+            signal_evidence = row.get('signal_evidence')
+            values.append([
+                row['source'],
+                row['sector_type'],
+                str(row['sector_id']),
+                row['trade_date'],
+                str(row['model_version']),
+                str(row.get('sector_name') or row['sector_id']),
+                str(row['role']),
+                str(row['role_label']),
+                json.dumps(matched_roles, ensure_ascii=False) if matched_roles is not None else None,
+                bool(row.get('conflict_resolved', False)),
+                json.dumps(evolution_tags, ensure_ascii=False) if evolution_tags is not None else None,
+                row.get('history_days'),
+                row.get('history_status'),
+                bool(row.get('fermenting', False)),
+                bool(row.get('warming', False)),
+                bool(row.get('capital_leading', False)),
+                row.get('capital_strength_score'),
+                row.get('capital_strength_rank'),
+                row.get('capital_strength_top_pct'),
+                row.get('outflow_strength_rank'),
+                row.get('outflow_strength_top_pct'),
+                json.dumps(role_evidence, ensure_ascii=False) if role_evidence is not None else None,
+                json.dumps(signal_evidence, ensure_ascii=False) if signal_evidence is not None else None,
+                row.get('data_status'),
+                computed_at,
+                available_at,
+            ])
+        if not values:
+            return 0
+        groups = sorted({(r[0], r[1], r[3], r[4]) for r in values})
+        try:
+            self.db.execute('BEGIN TRANSACTION')
+            self.db.executemany(
+                '''DELETE FROM sector_capital_role_daily
+                   WHERE source=? AND sector_type=? AND trade_date=? AND model_version=?''',
+                groups,
+            )
+            self.db.executemany(
+                '''INSERT INTO sector_capital_role_daily (
+                     source, sector_type, sector_id, trade_date, model_version, sector_name,
+                     role, role_label, matched_roles, conflict_resolved,
+                     evolution_tags, history_days, history_status,
+                     fermenting, warming, capital_leading,
+                     capital_strength_score, capital_strength_rank, capital_strength_top_pct,
+                     outflow_strength_rank, outflow_strength_top_pct,
+                     role_evidence, signal_evidence, data_status,
+                     computed_at, available_at
+                   ) VALUES (
+                     ?,?,?,?,?,?,
+                     ?,?,?,?,
+                     ?,?,?,
+                     ?,?,?,
+                     ?,?,?,
+                     ?,?,
+                     ?,?,?,
+                     ?,?
+                   )''',
+                values,
+            )
+            self.db.execute('COMMIT')
+        except Exception:
+            self.db.execute('ROLLBACK')
+            raise
+        return len(values)
+
+    def _decode_sector_capital_role_daily_row(self, row):
+        td = row[3].date() if hasattr(row[3], 'date') else row[3]
+        return {
+            'source': row[0],
+            'sector_type': row[1],
+            'sector_id': str(row[2]),
+            'trade_date': td,
+            'model_version': str(row[4]),
+            'sector_name': str(row[5]),
+            'role': str(row[6]),
+            'role_label': str(row[7]),
+            'matched_roles': self._decode_json_col(row[8]) or [],
+            'conflict_resolved': bool(row[9]) if row[9] is not None else False,
+            'evolution_tags': self._decode_json_col(row[10]) or [],
+            'history_days': int(row[11]) if row[11] is not None else 0,
+            'history_status': row[12],
+            'fermenting': bool(row[13]) if row[13] is not None else False,
+            'warming': bool(row[14]) if row[14] is not None else False,
+            'capital_leading': bool(row[15]) if row[15] is not None else False,
+            'capital_strength_score': float(row[16]) if row[16] is not None else None,
+            'capital_strength_rank': int(row[17]) if row[17] is not None else None,
+            'capital_strength_top_pct': float(row[18]) if row[18] is not None else None,
+            'outflow_strength_rank': int(row[19]) if row[19] is not None else None,
+            'outflow_strength_top_pct': float(row[20]) if row[20] is not None else None,
+            'role_evidence': self._decode_json_col(row[21]) or {},
+            'signal_evidence': self._decode_json_col(row[22]) or {},
+            'data_status': row[23],
+            'computed_at': row[24],
+            'available_at': row[25],
+        }
+
+    def sector_capital_roles_on_date(
+        self,
+        source,
+        sector_type,
+        trade_date,
+        *,
+        model_version='m4_role_v1',
+        as_of=None,
+    ):
+        """Load confirmed daily role rows for one trade_date honoring as_of."""
+        if not self._table_columns('sector_capital_role_daily'):
+            return []
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        rows = self.db.execute(
+            '''SELECT source, sector_type, sector_id, trade_date, model_version, sector_name,
+                 role, role_label, matched_roles, conflict_resolved,
+                 evolution_tags, history_days, history_status,
+                 fermenting, warming, capital_leading,
+                 capital_strength_score, capital_strength_rank, capital_strength_top_pct,
+                 outflow_strength_rank, outflow_strength_top_pct,
+                 role_evidence, signal_evidence, data_status,
+                 computed_at, available_at
+               FROM sector_capital_role_daily
+               WHERE source=? AND sector_type=? AND trade_date=? AND model_version=?
+                 AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+               ORDER BY capital_strength_rank ASC NULLS LAST, sector_id ASC''',
+            [source, sector_type, trade_date, model_version, cutoff, cutoff],
+        ).fetchall()
+        return [self._decode_sector_capital_role_daily_row(r) for r in rows]
+
+    def sector_capital_role_history(
+        self,
+        source,
+        sector_type,
+        *,
+        end_date,
+        start_date=None,
+        sector_ids=None,
+        model_version='m4_role_v1',
+        as_of=None,
+        limit_days=None,
+    ):
+        """Load confirmed daily role history chronologically by (trade_date, sector_id)."""
+        if not self._table_columns('sector_capital_role_daily'):
+            return []
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        date_filter_dates = None
+        if limit_days is not None:
+            d_rows = self.db.execute(
+                '''SELECT DISTINCT trade_date FROM sector_capital_role_daily
+                   WHERE source=? AND sector_type=? AND model_version=?
+                     AND trade_date <= ?
+                     AND (? IS NULL OR trade_date >= ?)
+                     AND (? IS NULL OR (available_at IS NOT NULL AND available_at <= ?))
+                   ORDER BY trade_date DESC LIMIT ?''',
+                [source, sector_type, model_version, end_date, start_date, start_date, cutoff, cutoff, int(limit_days)],
+            ).fetchall()
+            date_filter_dates = [r[0].date() if hasattr(r[0], 'date') else r[0] for r in reversed(d_rows)]
+            if not date_filter_dates:
+                return []
+
+        params = [source, sector_type, model_version]
+        clauses = ['source=?', 'sector_type=?', 'model_version=?']
+        if date_filter_dates is not None:
+            ph = ','.join('?' for _ in date_filter_dates)
+            clauses.append(f'trade_date IN ({ph})')
+            params.extend(date_filter_dates)
+        else:
+            clauses.append('trade_date <= ?')
+            params.append(end_date)
+            if start_date is not None:
+                clauses.append('trade_date >= ?')
+                params.append(start_date)
+        if sector_ids is not None:
+            sids = sorted({str(s) for s in sector_ids})
+            if not sids:
+                return []
+            ph = ','.join('?' for _ in sids)
+            clauses.append(f'sector_id IN ({ph})')
+            params.extend(sids)
+        if cutoff is not None:
+            clauses.append('available_at IS NOT NULL AND available_at <= ?')
+            params.append(cutoff)
+
+        where_sql = ' AND '.join(clauses)
+        rows = self.db.execute(
+            f'''SELECT source, sector_type, sector_id, trade_date, model_version, sector_name,
+                  role, role_label, matched_roles, conflict_resolved,
+                  evolution_tags, history_days, history_status,
+                  fermenting, warming, capital_leading,
+                  capital_strength_score, capital_strength_rank, capital_strength_top_pct,
+                  outflow_strength_rank, outflow_strength_top_pct,
+                  role_evidence, signal_evidence, data_status,
+                  computed_at, available_at
+                FROM sector_capital_role_daily
+                WHERE {where_sql}
+                ORDER BY trade_date ASC, sector_id ASC''',
+            params,
+        ).fetchall()
+        return [self._decode_sector_capital_role_daily_row(r) for r in rows]
+
