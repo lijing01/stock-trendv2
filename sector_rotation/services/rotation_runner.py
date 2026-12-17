@@ -180,6 +180,20 @@ def _read_valid_close_regime(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+def _read_valid_close_sector_capital(path: Path) -> dict[str, Any] | None:
+    payload = _read_metadata(path)
+    if not payload:
+        return None
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("report_status") != "close"
+        or not payload.get("trade_date")
+        or not isinstance(payload.get("types"), dict)
+    ):
+        return None
+    return payload
+
+
 def decide(
     now: datetime,
     calendar: Iterable[date],
@@ -536,6 +550,7 @@ def _render(
     selection: dict[str, Any] | None = None,
     *,
     market_regime: dict[str, Any] | None = None,
+    sector_capital: dict[str, Any] | None = None,
     preloaded_series_by_type: Mapping[str, list[Any]] | None = None,
     source_note: str | None = None,
 ) -> str:
@@ -581,6 +596,7 @@ def _render(
         hotspots=hotspots,
         selection=selection,
         market_regime=market_regime,
+        sector_capital=sector_capital,
     )
 
 
@@ -852,6 +868,7 @@ def _ensure_market_capital_snapshot(
     now: datetime,
     config: Config,
     source: str = "tdx",
+    quote_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Backfill today's post-close full-A market + sector capital (~1.6s) when members-sync was reused."""
     from ..storage.repository import SectorRepository
@@ -871,9 +888,178 @@ def _ensure_market_capital_snapshot(
             now=now,
             source=source,
             config=config,
+            quote_records_out=quote_records_out,
         )
     except Exception as exc:
         return {"written": False, "reason": f"error:{type(exc).__name__}:{exc}"}
+    finally:
+        repo.close()
+
+
+def _build_sector_capital_report(
+    *,
+    db_path: Path | None,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    close_capital_path: Path | None = None,
+    intraday_snapshot: Any | None = None,
+    close_quote_records: list[dict[str, Any]] | None = None,
+    selection: Mapping[str, Any] | None = None,
+    snapshot_capture: Mapping[str, Any] | None = None,
+    source: str = "tdx",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Build M4-3 report payload + compact metadata summary for close (DB) or intraday (shared snapshot)."""
+    if db_path is None or not db_path.is_file():
+        return None, None
+    from ..storage.repository import SectorRepository
+    from .sector_capital import build_intraday_sector_capital_snapshot
+    from .sector_capital_judge import (
+        evaluate_close_sector_capital_judgment,
+        evaluate_intraday_sector_capital_judgment,
+    )
+    from .sector_capital_report import (
+        build_sector_capital_report_payload,
+        extract_resonance_scores,
+    )
+
+    if report_status == "intraday":
+        if intraday_snapshot is None:
+            return None, None
+        repo = SectorRepository(db_path, read_only=True)
+        try:
+            batch = build_intraday_sector_capital_snapshot(
+                repo,
+                intraday_snapshot,
+                trade_date=target_date,
+                source=source,
+                as_of=finished_at,
+                config=config,
+                persist_intraday=False,
+            )
+            quote_records = getattr(intraday_snapshot, "stock_quotes", None)
+            judged = evaluate_intraday_sector_capital_judgment(
+                repo,
+                batch,
+                stock_quotes=quote_records,
+                source=source,
+                as_of=finished_at,
+                config=config,
+            )
+            res_scores = extract_resonance_scores(
+                selection=selection,
+                snapshot_capture=snapshot_capture,
+            )
+            close_baseline = (
+                _read_valid_close_sector_capital(close_capital_path)
+                if close_capital_path is not None
+                else None
+            )
+            if close_baseline is not None and close_baseline.get("trade_date") == target_date.isoformat():
+                close_baseline = None
+            if close_baseline is None:
+                prior_days = [d for d in calendar if d < target_date]
+                if prior_days:
+                    prior_day = prior_days[-1]
+                    try:
+                        prior_judged, _ = evaluate_close_sector_capital_judgment(
+                            repo,
+                            trade_date=prior_day,
+                            source=source,
+                            as_of=finished_at,
+                            config=config,
+                            persist=False,
+                        )
+                        if prior_judged is not None:
+                            prior_sel = (
+                                selection.get("close_baseline")
+                                if isinstance(selection, Mapping)
+                                else None
+                            )
+                            prior_res = extract_resonance_scores(
+                                selection=prior_sel if isinstance(prior_sel, Mapping) else None,
+                                repo=repo,
+                                trade_date=prior_day,
+                                source=source,
+                            )
+                            close_baseline = build_sector_capital_report_payload(
+                                prior_judged,
+                                resonance_scores=prior_res,
+                                repo=repo,
+                                as_of=finished_at,
+                            )
+                    except Exception:
+                        close_baseline = None
+
+            report_payload = build_sector_capital_report_payload(
+                judged,
+                quote_records=quote_records,
+                resonance_scores=res_scores,
+                repo=repo,
+                as_of=finished_at,
+                close_baseline=close_baseline,
+            )
+            summary = {
+                "mode": "intraday",
+                "trade_date": target_date.isoformat(),
+                "pit_members_date": batch.pit_members_date.isoformat() if batch.pit_members_date else None,
+                "pit_status": batch.pit_status,
+                "session_phase": batch.session_phase,
+                "industry_sectors": len(batch.by_type.get("industry") or ()),
+                "concept_sectors": len(batch.by_type.get("concept") or ()),
+                "full_a_main_net_yi": batch.market_benchmark.to_dict().get("full_a_main_net_yi"),
+                "judgment": judged.summary_dict(),
+            }
+            return report_payload, summary
+        except Exception:
+            return None, None
+        finally:
+            repo.close()
+
+    # Close mode: read from DB and persist confirmed close roles when available
+    repo = SectorRepository(db_path, read_only=False)
+    try:
+        hy_rows = repo.sector_capital_on_date(source, "industry", target_date, as_of=finished_at)
+        gn_rows = repo.sector_capital_on_date(source, "concept", target_date, as_of=finished_at)
+        if not hy_rows and not gn_rows:
+            return None, None
+        judged, _ = evaluate_close_sector_capital_judgment(
+            repo,
+            trade_date=target_date,
+            stock_quotes=close_quote_records or None,
+            source=source,
+            as_of=finished_at,
+            config=config,
+            persist=True,
+        )
+        if judged is None:
+            return None, None
+        res_scores = extract_resonance_scores(
+            selection=selection,
+            snapshot_capture=snapshot_capture,
+            repo=repo,
+            trade_date=target_date,
+            source=source,
+        )
+        report_payload = build_sector_capital_report_payload(
+            judged,
+            quote_records=close_quote_records or None,
+            resonance_scores=res_scores,
+            repo=repo,
+            as_of=finished_at,
+        )
+        summary = {
+            "mode": "close",
+            "trade_date": target_date.isoformat(),
+            "industry_sectors": len(hy_rows),
+            "concept_sectors": len(gn_rows),
+            "judgment": judged.summary_dict(),
+        }
+        return report_payload, summary
+    except Exception:
+        return None, None
     finally:
         repo.close()
 
@@ -888,72 +1074,18 @@ def _build_sector_capital_summary(
     intraday_snapshot: Any | None = None,
     source: str = "tdx",
 ) -> dict[str, Any] | None:
-    """Build read-only sector capital + M4-2 judgment summary for close (DB) or intraday (shared snapshot)."""
-    if db_path is None or not db_path.is_file():
-        return None
-    from ..storage.repository import SectorRepository
-    from .sector_capital import build_intraday_sector_capital_snapshot
-    from .sector_capital_judge import (
-        evaluate_close_sector_capital_judgment,
-        evaluate_intraday_sector_capital_judgment,
+    """Backward-compatible helper returning only the compact M4-2 summary dict."""
+    _, summary = _build_sector_capital_report(
+        db_path=db_path,
+        calendar=[target_date],
+        target_date=target_date,
+        report_status=report_status,
+        finished_at=finished_at,
+        config=config,
+        intraday_snapshot=intraday_snapshot,
+        source=source,
     )
-
-    repo = SectorRepository(db_path, read_only=True)
-    try:
-        if report_status == "intraday":
-            if intraday_snapshot is None:
-                return None
-            batch = build_intraday_sector_capital_snapshot(
-                repo,
-                intraday_snapshot,
-                trade_date=target_date,
-                source=source,
-                as_of=finished_at,
-                config=config,
-                persist_intraday=False,
-            )
-            judged = evaluate_intraday_sector_capital_judgment(
-                repo,
-                batch,
-                stock_quotes=getattr(intraday_snapshot, "stock_quotes", None),
-                source=source,
-                as_of=finished_at,
-                config=config,
-            )
-            return {
-                "mode": "intraday",
-                "trade_date": target_date.isoformat(),
-                "pit_members_date": batch.pit_members_date.isoformat() if batch.pit_members_date else None,
-                "pit_status": batch.pit_status,
-                "session_phase": batch.session_phase,
-                "industry_sectors": len(batch.by_type.get("industry") or ()),
-                "concept_sectors": len(batch.by_type.get("concept") or ()),
-                "full_a_main_net_yi": batch.market_benchmark.to_dict().get("full_a_main_net_yi"),
-                "judgment": judged.summary_dict(),
-            }
-        hy_rows = repo.sector_capital_on_date(source, "industry", target_date, as_of=finished_at)
-        gn_rows = repo.sector_capital_on_date(source, "concept", target_date, as_of=finished_at)
-        if not hy_rows and not gn_rows:
-            return None
-        judged, _ = evaluate_close_sector_capital_judgment(
-            repo,
-            trade_date=target_date,
-            source=source,
-            as_of=finished_at,
-            config=config,
-            persist=False,
-        )
-        return {
-            "mode": "close",
-            "trade_date": target_date.isoformat(),
-            "industry_sectors": len(hy_rows),
-            "concept_sectors": len(gn_rows),
-            "judgment": judged.summary_dict() if judged is not None else None,
-        }
-    except Exception:
-        return None
-    finally:
-        repo.close()
+    return summary
 
 
 def _build_market_regime(
@@ -1051,6 +1183,7 @@ def _default_members_sync(
     now: datetime,
     source: str = "tdx",
     config: Config | None = None,
+    quote_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from ..storage.repository import SectorRepository
     from .members_sync import sync_members_and_stocks
@@ -1067,6 +1200,7 @@ def _default_members_sync(
             now=now,
             raw_snapshot_dir=raw_snapshot_dir,
             config=config,
+            quote_records_out=quote_records_out,
         )
     finally:
         repo.close()
@@ -1151,6 +1285,9 @@ def run(
     capture = {}
     resolved_regime_output = output.with_name(f"{output.stem}-regime.json")
     resolved_close_regime = output.with_name(f"{output.stem}-regime-close.json")
+    resolved_capital_output = output.with_name(f"{output.stem}-capital.json")
+    resolved_close_capital = output.with_name(f"{output.stem}-capital-close.json")
+    close_quote_records_box: list[dict[str, Any]] = []
 
     use_duckdb = (probe_fn is None) if use_duckdb_sectors is None else (use_duckdb_sectors and probe_fn is None)
     effective_benchmark_path = benchmark_path
@@ -1244,6 +1381,7 @@ def run(
                         trade_date=decision.target_date,
                         now=now,
                         config=cfg,
+                        quote_records_out=close_quote_records_box,
                     )
                     if cap_res is not None:
                         members_sync_info["market_capital_sync"] = cap_res
@@ -1266,6 +1404,7 @@ def run(
                         raw_snapshot_dir=resolved_members_dir,
                         now=now,
                         config=cfg,
+                        quote_records_out=close_quote_records_box,
                     )
                 if isinstance(sync_res.get("validation"), dict):
                     members_sync_validation = sync_res["validation"]
@@ -1604,13 +1743,18 @@ def run(
                 and benchmark_sync_info.get("index_rows_written") is not None
             ),
         )
-        sector_capital_summary = _build_sector_capital_summary(
+        sector_capital, sector_capital_summary = _build_sector_capital_report(
             db_path=effective_db_path,
+            calendar=calendar_values,
             target_date=decision.target_date,
             report_status=decision.report_status,
             finished_at=finished_at,
             config=cfg,
+            close_capital_path=resolved_close_capital,
             intraday_snapshot=intraday_snap_for_regime,
+            close_quote_records=close_quote_records_box or None,
+            selection=selection,
+            snapshot_capture=capture,
         )
 
         validation_checks: list[dict[str, Any]] = [catalog_drift_check]
@@ -1678,6 +1822,8 @@ def run(
             render_kwargs["source_note"] = render_source_note
         if market_regime is not None:
             render_kwargs["market_regime"] = market_regime
+        if sector_capital is not None:
+            render_kwargs["sector_capital"] = sector_capital
 
         if hotspots is None and selection is None:
             html = _render(
@@ -1776,6 +1922,14 @@ def run(
             if decision.report_status == "close":
                 metadata["close_regime_path"] = str(resolved_close_regime)
                 publish_files.append((resolved_close_regime, regime_bytes))
+        if sector_capital is not None:
+            capital_bytes = json.dumps(sector_capital, ensure_ascii=False, indent=2).encode("utf-8")
+            metadata["capital_path"] = str(resolved_capital_output)
+            metadata["capital_sha256"] = hashlib.sha256(capital_bytes).hexdigest()
+            publish_files.append((resolved_capital_output, capital_bytes))
+            if decision.report_status == "close":
+                metadata["close_capital_path"] = str(resolved_close_capital)
+                publish_files.append((resolved_close_capital, capital_bytes))
         publish_files.append(
             (metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"))
         )
@@ -1839,6 +1993,8 @@ def run(
             result["regime_score"] = market_regime.get("total_score")
             result["regime_label"] = market_regime.get("regime_label")
             result["regime_model_version"] = market_regime.get("model_version")
+        if sector_capital is not None:
+            result["sector_capital"] = str(resolved_capital_output)
         return result
     except Exception as exc:
         preservation = (

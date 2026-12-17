@@ -574,6 +574,7 @@ def sync_market_capital_snapshot(
     client_factory: Callable[[], Any] = _default_tdx_client_factory,
     config: Config | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    quote_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Lightweight (~1.6s) post-close capture of full-A main-force net inflow into DuckDB."""
     cfg = config or Config()
@@ -596,6 +597,10 @@ def sync_market_capital_snapshot(
     finally:
         if owns_client:
             _close_client_quietly(holder.client)
+
+    if quote_records_out is not None and records:
+        quote_records_out.clear()
+        quote_records_out.extend(records)
 
     if cap is None:
         return {"written": False, "reason": "capital_fields_unavailable"}
@@ -802,6 +807,7 @@ def sync_members_and_stocks(
     retries: int | None = None,
     retry_backoff: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    quote_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Capture daily PIT sector members (GN/HY), constituent stock bars, and sector breadth.
 
@@ -958,6 +964,9 @@ def sync_members_and_stocks(
                     sleep_fn=sleep_fn,
                 )
             )
+            if quote_records_out is not None and market_quote_records:
+                quote_records_out.clear()
+                quote_records_out.extend(market_quote_records)
 
         stock_bars_by_code: dict[str, list[StockDailyBar]] = {}
         stock_rows_to_store: list[dict[str, Any]] = []

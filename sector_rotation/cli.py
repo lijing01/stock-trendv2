@@ -79,6 +79,7 @@ def main(argv=None):
             p.add_argument('--persist', action='store_true', help='close 写入 sector_capital_daily（配合 --judge 同步写入 sector_capital_role_daily）；intraday 写入 sector_capital_intraday')
             p.add_argument('--live', action='store_true', help='实时拉取全A行情聚合（intraday 默认实时）')
             p.add_argument('--judge', action='store_true', help='运行 M4-2 五类角色、实时发酵/升温/资金先行与演化标签判定并输出规则证据')
+            p.add_argument('--html-output', type=Path, help='可选；配合 --judge 输出独立 M4-3 板块资金 HTML 报告路径')
             p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
             p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
     args = parser.parse_args(argv)
@@ -605,9 +606,13 @@ def _run_sector_capital(repo, args, cfg):
     known_at = _aware_datetime(args.known_at, 'known-at')
     req_types = SECTOR_TYPES if args.type == 'all' else (args.type,)
     run_judge = bool(getattr(args, 'judge', False))
+    html_output = getattr(args, 'html_output', None)
+    judged_for_html = None
+    quotes_for_html = None
 
     if args.mode == 'intraday':
         snap = fetch_intraday_market_snapshot(trade_date=args.date, now=known_at)
+        quotes_for_html = snap.stock_quotes
         batch = build_intraday_sector_capital_snapshot(
             repo,
             snap,
@@ -626,6 +631,7 @@ def _run_sector_capital(repo, args, cfg):
                 as_of=known_at,
                 config=cfg,
             )
+            judged_for_html = judged
             payload = judged.to_dict(top_n=args.top)
         else:
             payload = batch.to_dict(top_n=args.top)
@@ -646,6 +652,7 @@ def _run_sector_capital(repo, args, cfg):
         )
         if judged is None:
             raise SystemExit(f"未能生成收盘板块角色判定：{role_persist.get('reason')}")
+        judged_for_html = judged
         payload = judged.to_dict(top_n=args.top)
         if args.persist:
             payload['role_persist_result'] = role_persist
@@ -670,6 +677,7 @@ def _run_sector_capital(repo, args, cfg):
                 config=cfg,
                 persist=bool(args.persist),
             )
+            judged_for_html = judged
             payload = judged.to_dict(top_n=args.top) if judged is not None else batch.to_dict(top_n=args.top)
             payload['role_persist_result'] = role_persist
         else:
@@ -689,6 +697,31 @@ def _run_sector_capital(repo, args, cfg):
             'mode': 'close',
             'types': types_payload,
         }
+
+    if html_output is not None:
+        if judged_for_html is None:
+            raise SystemExit('--html-output 需配合 --judge 使用')
+        from .services.sector_capital_report import (
+            build_sector_capital_report_payload,
+            extract_resonance_scores,
+            render_standalone_sector_capital_html,
+        )
+
+        res_scores = extract_resonance_scores(repo=repo, trade_date=args.date, source=args.source)
+        report_payload = build_sector_capital_report_payload(
+            judged_for_html,
+            quote_records=quotes_for_html,
+            resonance_scores=res_scores,
+            repo=repo,
+            as_of=known_at,
+        )
+        html_text = render_standalone_sector_capital_html(
+            report_payload,
+            generated_at=known_at,
+            source_note=f"CLI sector-capital ({args.source} · {args.mode})",
+        )
+        html_output.parent.mkdir(parents=True, exist_ok=True)
+        html_output.write_text(html_text, encoding='utf-8')
 
     text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
     if args.output:

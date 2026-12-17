@@ -1368,6 +1368,7 @@ def render_report(
     hotspots: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
     market_regime: dict[str, Any] | None = None,
+    sector_capital: dict[str, Any] | None = None,
 ) -> str:
     if report_status not in {"close", "intraday"}:
         raise ValueError("report_status 必须为 close 或 intraday")
@@ -1434,6 +1435,21 @@ def render_report(
         if market_regime is not None
         else ""
     )
+    sector_capital_section = ""
+    sector_capital_css = ""
+    sector_capital_js = ""
+    if sector_capital is not None:
+        from .sector_capital_report import (
+            SECTOR_CAPITAL_CSS,
+            SECTOR_CAPITAL_JS,
+            render_sector_capital_section,
+        )
+
+        sector_capital_section = render_sector_capital_section(
+            sector_capital, report_status=report_status
+        )
+        sector_capital_css = SECTOR_CAPITAL_CSS
+        sector_capital_js = SECTOR_CAPITAL_JS
     selection_section = (
         _render_selection_section(selection, report_status=report_status)
         if selection is not None
@@ -1506,12 +1522,14 @@ thead em{{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px
 .research-note{{margin:4px 2px 0;color:var(--muted);font-size:12px}}
 tr.hidden{{display:none}}
 footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:900px){{.rg-grid{{grid-template-columns:repeat(2,1fr)}}}} @media(max-width:700px){{main{{padding:20px 12px}}.metrics{{grid-template-columns:repeat(2,1fr)}}}}
+{sector_capital_css}
 </style></head><body><main>
 <h1>A股五日热点轮动（{status_label}）</h1><p class="subtitle">{subtitle}</p>
 <div class="notice"><b>实验数据提示</b>本报告来自 easy_tdx 隔离探测数据，未写入正式数据库。目录是采集时的当前目录，并非历史点时目录；板块 ID 长期稳定性、日线收盘最终性及独立行情一致性尚未通过正式验收。{"最新日期为采集时的盘中值，不是收盘价。" if report_status == "intraday" else ""}报告仅用于观察轮动，不构成投资建议。</div>
 {regime_section}
 <div class="tabs"><button class="active" data-target="GN">概念板块</button><button data-target="HY">行业板块</button></div>
 {"".join(sections)}
+{sector_capital_section}
 {selection_section}
 <footer>报告状态：{status_label} · 生成时间：{format_time(generated_at)}{" · " + collection_note if collection_note else ""} · {escape(source_note)}{hotspot_footer}</footer>
 </main><script>
@@ -1541,6 +1559,7 @@ document.querySelectorAll('.model-switch button[data-model-target]').forEach(b=>
   b.classList.add('active');
   wrap.querySelectorAll('.model-view').forEach(v=>v.classList.toggle('active',v.dataset.modelView===b.dataset.modelTarget));
 }}));
+{sector_capital_js}
 </script></body></html>"""
 
 
@@ -1560,6 +1579,8 @@ def generate_report(
     selection_output: Path | None = None,
     market_regime: dict[str, Any] | None = None,
     regime_output: Path | None = None,
+    sector_capital: dict[str, Any] | None = None,
+    sector_capital_output: Path | None = None,
 ) -> Path:
     dates, rankings, coverage = load_rankings(
         raw_dir, trading_days, as_of=as_of, include_as_of=include_as_of,
@@ -1573,6 +1594,7 @@ def generate_report(
         hotspots=hotspots,
         selection=selection,
         market_regime=market_regime,
+        sector_capital=sector_capital,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html, encoding="utf-8")
@@ -1594,6 +1616,12 @@ def generate_report(
             json.dumps(market_regime, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    if sector_capital is not None and sector_capital_output is not None:
+        sector_capital_output.parent.mkdir(parents=True, exist_ok=True)
+        sector_capital_output.write_text(
+            json.dumps(sector_capital, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     return output
 
 
@@ -1611,9 +1639,11 @@ def main(argv=None):
     parser.add_argument("--compare-raw", type=Path, help="可选；下一批次 raw 目录，用于同源收盘一致性检查")
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
     parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径（cli.py select 输出）")
+    parser.add_argument("--sector-capital", type=Path, help="可选；已生成的 M4-3 板块资金报告 JSON 路径")
     parser.add_argument("--db", type=Path, help="可选；含点时成分股与个股日线的 DuckDB 数据库路径")
     parser.add_argument("--allow-static-members-replay", action="store_true", help="显式允许静态成分股回放并强制标注 static_members_replay")
     parser.add_argument("--selection-output", type=Path, help="可选；同批次双板块选股 JSON 输出路径")
+    parser.add_argument("--sector-capital-output", type=Path, help="可选；同批次板块资金报告 JSON 输出路径")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -1648,8 +1678,12 @@ def main(argv=None):
         benchmark_path=args.benchmark,
         allow_static_members_replay=args.allow_static_members_replay,
     )
+    sector_capital = _read_json(args.sector_capital) if args.sector_capital is not None else None
     hotspots_out = args.hotspots_output or args.output.with_name(f"{args.output.stem}-hotspots.json")
     selection_out = args.selection_output or args.output.with_name(f"{args.output.stem}-selection.json")
+    capital_out = args.sector_capital_output or (
+        args.output.with_name(f"{args.output.stem}-capital.json") if sector_capital is not None else None
+    )
     generate_report(
         args.raw,
         args.output,
@@ -1661,6 +1695,8 @@ def main(argv=None):
         hotspots_output=hotspots_out,
         selection=selection,
         selection_output=selection_out,
+        sector_capital=sector_capital,
+        sector_capital_output=capital_out,
     )
     print(args.output)
 
