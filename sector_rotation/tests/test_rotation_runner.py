@@ -401,7 +401,8 @@ def test_auto_sync_close_runs_benchmark_and_members_only_on_close(tmp_path, monk
     assert res_close["action"] == "generated"
     assert [e[0] for e in events] == ["bench", "members", "probe"]
     assert events[0][1:] == (bench_csv, "000300", 1, 120)
-    assert events[1][2:] == (date(2026, 12, 8), 80, "members-20261208")
+    assert events[1][2:] == (date(2026, 12, 8), rotation_runner.DEFAULT_MEMBERS_BARS, "members-20261208")
+    assert rotation_runner.DEFAULT_MEMBERS_BARS == 180
     assert res_close["benchmark_sync"]["code"] == "000300"
     assert res_close["members_sync"]["action"] == "synced"
 

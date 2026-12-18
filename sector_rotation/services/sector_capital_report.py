@@ -747,6 +747,14 @@ def _render_leader_chip(prefix: str, leader: Mapping[str, Any] | None, *, metric
     else:
         val = _fmt_yi(_finite(leader.get("amount_yi")), signed=False)
         cls = ""
+    if code:
+        return (
+            f'<span class="cap-leader">'
+            f'<button type="button" class="cap-leader-btn" data-stock-code="{code}" '
+            f'data-stock-name="{name}" title="点击查看 {name} ({code}) K线图">'
+            f'<em>{escape(prefix)}</em> <b>{name}</b>{zt} <span class="{cls}">{escape(val)}</span>'
+            f"</button></span>"
+        )
     return (
         f'<span class="cap-leader" title="{name} ({code})">'
         f'<em>{escape(prefix)}</em> <b>{name}</b>{zt} <span class="{cls}">{escape(val)}</span></span>'
@@ -1316,8 +1324,9 @@ def render_sector_capital_section(
     sector_capital: Mapping[str, Any],
     *,
     report_status: str = "close",
+    stock_charts: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render the complete M4-3 Sector Capital Monitor section + deduplicated JSON data block."""
+    """Render the complete M4-3/M4-4 Sector Capital Monitor section + JSON data blocks."""
     cap_status = str(sector_capital.get("mode") or sector_capital.get("report_status") or report_status)
     close_baseline = sector_capital.get("close_baseline")
     has_dual = (
@@ -1381,12 +1390,20 @@ def render_sector_capital_section(
         + "</script>"
     )
 
+    effective_charts = stock_charts if stock_charts is not None else sector_capital.get("stock_charts")
+    chart_drawer_html = ""
+    if isinstance(effective_charts, Mapping):
+        from .stock_chart import render_stock_chart_drawer
+
+        chart_drawer_html = render_stock_chart_drawer(effective_charts)
+
     return (
         '<section class="hotspots-block capital-block" id="sector-capital-monitor">'
         '<div class="hs-head"><h2>板块资金轮动与角色监控（M4-3 · 研究观察）</h2>'
         f"{pills_html}</div>"
         f"{views_html}"
         f"{data_script}"
+        f"{chart_drawer_html}"
         "</section>"
     )
 
@@ -1689,15 +1706,26 @@ def render_standalone_sector_capital_html(
     *,
     generated_at: datetime | None = None,
     source_note: str = "sector_capital_report",
+    stock_charts: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render a standalone self-contained HTML page containing the M4-3 section."""
+    """Render a standalone self-contained HTML page containing the M4-3/M4-4 section."""
     ts = generated_at or datetime.now(SHANGHAI)
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=SHANGHAI)
     ts_str = ts.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S %Z")
     mode = str(sector_capital.get("mode") or sector_capital.get("report_status") or "close")
     status_label = "盘中" if mode == "intraday" else "盘后"
-    section_html = render_sector_capital_section(sector_capital, report_status=mode)
+    effective_charts = stock_charts if stock_charts is not None else sector_capital.get("stock_charts")
+    section_html = render_sector_capital_section(
+        sector_capital, report_status=mode, stock_charts=effective_charts
+    )
+    chart_css = ""
+    chart_js = ""
+    if isinstance(effective_charts, Mapping):
+        from .stock_chart import STOCK_CHART_CSS, STOCK_CHART_JS
+
+        chart_css = STOCK_CHART_CSS
+        chart_js = STOCK_CHART_JS
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>板块资金轮动与角色监控（{status_label}）</title>
@@ -1717,9 +1745,10 @@ main{{max-width:1440px;margin:auto;padding:28px 24px 56px}} h1{{margin:0 0 6px;f
 .research-note{{margin:6px 2px 0;color:var(--muted);font-size:12px}}
 footer{{color:var(--muted);margin-top:16px;font-size:12px}}
 {SECTOR_CAPITAL_CSS}
+{chart_css}
 </style></head><body><main>
 <h1>A股板块资金轮动与角色监控（{status_label}）</h1>
-<p class="subtitle">实时发酵/升温双榜 · 五类角色卡片 · 成分股展开与四维排序</p>
+<p class="subtitle">实时发酵/升温双榜 · 五类角色卡片 · 成分股展开与四维排序 · 60/120日K线联动</p>
 {section_html}
 <footer>状态：{status_label} · 生成时间：{escape(ts_str)} · {escape(source_note)}</footer>
 </main><script>
@@ -1730,4 +1759,5 @@ document.querySelectorAll('.model-switch button[data-model-target]').forEach(b=>
   wrap.querySelectorAll('.model-view').forEach(v=>v.classList.toggle('active',v.dataset.modelView===b.dataset.modelTarget));
 }}));
 {SECTOR_CAPITAL_JS}
+{chart_js}
 </script></body></html>"""

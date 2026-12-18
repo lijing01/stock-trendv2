@@ -551,6 +551,7 @@ def _render(
     *,
     market_regime: dict[str, Any] | None = None,
     sector_capital: dict[str, Any] | None = None,
+    stock_charts: dict[str, Any] | None = None,
     preloaded_series_by_type: Mapping[str, list[Any]] | None = None,
     source_note: str | None = None,
 ) -> str:
@@ -597,6 +598,7 @@ def _render(
         selection=selection,
         market_regime=market_regime,
         sector_capital=sector_capital,
+        stock_charts=stock_charts,
     )
 
 
@@ -807,7 +809,7 @@ DEFAULT_BENCHMARK_NAME = "CSI300"
 DEFAULT_BENCHMARK_CODE = "000300"
 DEFAULT_BENCHMARK_MARKET = 1
 DEFAULT_BENCHMARK_BARS = 120
-DEFAULT_MEMBERS_BARS = 80
+DEFAULT_MEMBERS_BARS = 180
 
 
 def _has_pit_members_and_stocks(
@@ -1060,6 +1062,68 @@ def _build_sector_capital_report(
         return report_payload, summary
     except Exception:
         return None, None
+    finally:
+        repo.close()
+
+
+def _build_stock_charts(
+    *,
+    db_path: Path | None,
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    sector_capital: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
+    intraday_snapshot: Any | None = None,
+    source: str = "tdx",
+) -> dict[str, Any] | None:
+    """Build compact M4-4 K-line + MA5/10/20/60 + QFQ chart bundle for linked report stocks."""
+    if db_path is None or not db_path.is_file():
+        return None
+    codes: set[str] = set()
+    if isinstance(sector_capital, dict):
+        stocks_map = sector_capital.get("stocks")
+        if isinstance(stocks_map, dict):
+            codes.update(str(k).strip() for k in stocks_map.keys() if str(k).strip())
+        close_base = sector_capital.get("close_baseline")
+        if isinstance(close_base, dict) and isinstance(close_base.get("stocks"), dict):
+            codes.update(str(k).strip() for k in close_base["stocks"].keys() if str(k).strip())
+    if isinstance(selection, dict):
+        for item in selection.get("candidate_stocks") or ():
+            if isinstance(item, dict):
+                c = str(item.get("stock_code") or item.get("code") or "").strip()
+                if c:
+                    codes.add(c)
+    if not codes:
+        return None
+
+    from ..storage.repository import SectorRepository
+    from .stock_chart import build_stock_chart_bundle
+
+    intraday_quotes = None
+    if report_status == "intraday" and intraday_snapshot is not None:
+        raw_quotes = getattr(intraday_snapshot, "stock_quotes", None)
+        if raw_quotes:
+            intraday_quotes = raw_quotes
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        bundle = build_stock_chart_bundle(
+            repo,
+            sorted(codes),
+            trade_date=target_date,
+            as_of=finished_at,
+            source=source,
+            max_bars=max(60, int(getattr(config, "stock_chart_history_bars", 180))),
+            intraday_quotes=intraday_quotes,
+            report_status=report_status,
+        )
+        if not (bundle.get("s") or {}):
+            return None
+        return bundle
+    except Exception:
+        return None
     finally:
         repo.close()
 
@@ -1756,6 +1820,20 @@ def run(
             selection=selection,
             snapshot_capture=capture,
         )
+        stock_charts = (
+            _build_stock_charts(
+                db_path=effective_db_path,
+                target_date=decision.target_date,
+                report_status=decision.report_status,
+                finished_at=finished_at,
+                config=cfg,
+                sector_capital=sector_capital,
+                selection=selection,
+                intraday_snapshot=intraday_snap_for_regime,
+            )
+            if sector_capital is not None
+            else None
+        )
 
         validation_checks: list[dict[str, Any]] = [catalog_drift_check]
         if members_sync_validation is not None:
@@ -1824,6 +1902,8 @@ def run(
             render_kwargs["market_regime"] = market_regime
         if sector_capital is not None:
             render_kwargs["sector_capital"] = sector_capital
+        if stock_charts is not None:
+            render_kwargs["stock_charts"] = stock_charts
 
         if hotspots is None and selection is None:
             html = _render(
@@ -1879,6 +1959,8 @@ def run(
             metadata["db_path"] = str(effective_db_path)
         if sector_capital_summary is not None:
             metadata["sector_capital_summary"] = sector_capital_summary
+        if stock_charts is not None and isinstance(stock_charts.get("summary"), dict):
+            metadata["stock_charts_summary"] = stock_charts["summary"]
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
         if tracking:
             metadata["selection_tracking"] = tracking
@@ -2033,7 +2115,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--hotspots-output", type=Path, help="可选；同批次机读热点 JSON 输出路径")
     parser.add_argument("--selection", type=Path, help="可选；已生成的收盘双板块选股 JSON 路径")
     parser.add_argument("--db", type=Path, default=Path(cfg.db_path), help="DuckDB 主数据库路径（默认 data/sector_rotation.duckdb）")
-    parser.add_argument("--members-bars", type=int, default=DEFAULT_MEMBERS_BARS, help="自动执行 members-sync 时的个股日线根数（默认 80）")
+    parser.add_argument("--members-bars", type=int, default=DEFAULT_MEMBERS_BARS, help="自动执行 members-sync 时的个股日线根数（默认 180，满足 120 日 K 线与 MA60 预热）")
     parser.add_argument("--members-raw-dir", type=Path, help="可选；自动执行 members-sync 时的原始快照目录（默认 <data-root>/members-YYYYMMDD）")
     parser.add_argument("--skip-close-sync", action="store_true", help="跳过盘后自动 benchmark-sync 与 members-sync")
     parser.add_argument("--force", action="store_true", help="忽略当日报告缓存，强制重新生成报告")

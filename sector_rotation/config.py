@@ -73,6 +73,7 @@ class Config:
     tdx_request_retries: int = int(os.getenv('TDX_REQUEST_RETRIES', '3'))
     tdx_retry_backoff: float = float(os.getenv('TDX_RETRY_BACKOFF', '0.25'))
     stock_incremental_min_bars: int = int(os.getenv('STOCK_INCREMENTAL_MIN_BARS', '65'))
+    stock_chart_history_bars: int = int(os.getenv('STOCK_CHART_HISTORY_BARS', '180'))
     stock_overlap_tolerance: float = float(os.getenv('STOCK_OVERLAP_TOLERANCE', '1e-4'))
     stock_ex_rights_price_diff: float = float(os.getenv('STOCK_EX_RIGHTS_PRICE_DIFF', '0.01'))
     raw_retain_intraday_batches: int = int(os.getenv('RAW_RETAIN_INTRADAY_BATCHES', '3'))

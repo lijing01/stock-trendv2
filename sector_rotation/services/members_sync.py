@@ -722,6 +722,8 @@ def _stock_bar_to_db_row(
     source: str,
     bar: StockDailyBar,
     fetched_at: datetime,
+    *,
+    available_at: datetime | None = None,
 ) -> dict[str, Any]:
     return {
         "source": source,
@@ -743,7 +745,7 @@ def _stock_bar_to_db_row(
         "is_limit_down": bar.is_limit_down,
         "list_date": bar.list_date,
         "fetched_at": fetched_at,
-        "available_at": fetched_at,
+        "available_at": available_at if available_at is not None else fetched_at,
         "status": "final",
         "qfq_open": bar.qfq_open,
         "qfq_high": bar.qfq_high,
@@ -986,8 +988,12 @@ def sync_members_and_stocks(
                 wm_date = wm["max_trade_date"]
                 wm_raw_close = wm.get("last_raw_close")
                 gap_days = sum(1 for d in calendar if wm_date < d <= trade_date)
+                min_inc_bars = max(cfg.stock_incremental_min_bars, bars - 15)
+                wm_bar_cnt = int(wm.get("bar_count", 0) or 0)
+                wm_qfq_cnt = int(wm.get("qfq_bar_count", 0) or 0)
                 if (
-                    wm.get("bar_count", 0) >= cfg.stock_incremental_min_bars
+                    wm_bar_cnt >= min_inc_bars
+                    and wm_qfq_cnt >= wm_bar_cnt
                     and wm_raw_close is not None
                     and wm_raw_close > 0
                     and 1 <= gap_days
@@ -1256,3 +1262,214 @@ def sync_members_and_stocks(
         summary["finished_at"] = _shanghai(now).isoformat()
 
     return summary
+
+
+def backfill_stock_chart_history(
+    repo: Any,
+    *,
+    trade_date: date,
+    bars: int = 180,
+    min_bars: int | None = None,
+    stock_codes: Sequence[str] | None = None,
+    limit: int | None = None,
+    force: bool = False,
+    chunk_size: int = 100,
+    client: Any = None,
+    client_factory: Callable[[], Any] | None = None,
+    source: str = "tdx",
+    now: datetime | None = None,
+    config: Config | None = None,
+    retries: int | None = None,
+    retry_backoff: float | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Resumably backfill 180-bar NONE + QFQ stock_daily history and verify QFQ consistency.
+
+    Skips stocks that already have >= min_bars (default max(1, bars - 15)) AND full QFQ
+    coverage (`qfq_bar_count >= bar_count`), unless `force=True`. Commits every
+    `chunk_size` stocks so interrupted runs resume cleanly.
+    """
+    from .stock_chart import QFQ_STATUS_ANOMALY, verify_stock_qfq_series
+
+    started_at = _shanghai(now)
+    cfg = config or Config()
+    target_bars = max(60, int(bars))
+    eff_min_bars = min_bars if min_bars is not None else max(60, target_bars - 15)
+    eff_retries = cfg.tdx_request_retries if retries is None else max(1, int(retries))
+    eff_backoff = cfg.tdx_retry_backoff if retry_backoff is None else max(0.0, float(retry_backoff))
+
+    coverage_map = (
+        repo.stock_history_coverage(source, end_date=trade_date, stock_codes=stock_codes)
+        if hasattr(repo, "stock_history_coverage")
+        else {}
+    )
+    if stock_codes is not None:
+        candidate_codes = sorted({str(c).strip() for c in stock_codes if str(c).strip()})
+    else:
+        candidate_codes = sorted(coverage_map.keys())
+        if not candidate_codes and hasattr(repo, "db"):
+            rows = repo.db.execute(
+                "SELECT DISTINCT stock_code FROM sector_members WHERE source=? ORDER BY stock_code",
+                [source],
+            ).fetchall()
+            candidate_codes = [str(r[0]) for r in rows if r and r[0]]
+
+    # Collect known market/name metadata
+    meta_by_code: dict[str, tuple[str | None, int]] = {}
+    for code in candidate_codes:
+        info = coverage_map.get(code)
+        if info is not None and info.get("market") is not None:
+            meta_by_code[code] = (info.get("stock_name"), int(info["market"]))
+        else:
+            meta_by_code[code] = (
+                info.get("stock_name") if info else None,
+                _infer_market_from_code(code),
+            )
+
+    to_fetch: list[str] = []
+    skipped_complete = 0
+    for code in candidate_codes:
+        info = coverage_map.get(code)
+        if (
+            not force
+            and info is not None
+            and info["bar_count"] >= eff_min_bars
+            and info["qfq_bar_count"] >= info["bar_count"]
+        ):
+            skipped_complete += 1
+            continue
+        to_fetch.append(code)
+
+    if limit is not None and limit >= 0:
+        to_fetch = to_fetch[: int(limit)]
+
+    summary: dict[str, Any] = {
+        "source": source,
+        "trade_date": trade_date.isoformat(),
+        "target_bars": target_bars,
+        "min_bars": eff_min_bars,
+        "started_at": started_at.isoformat(),
+        "finished_at": None,
+        "candidates": len(candidate_codes),
+        "skipped_complete": skipped_complete,
+        "requested": len(to_fetch),
+        "updated": 0,
+        "failed": 0,
+        "bars_written": 0,
+        "qfq_audit": {
+            "verified": 0,
+            "verified_with_ex_rights": 0,
+            "partial_qfq_fallback_raw": 0,
+            "missing_qfq_raw_only": 0,
+            "anomaly": 0,
+            "ge_120_bars": 0,
+            "ge_180_bars": 0,
+            "ex_rights_samples": [],
+            "anomaly_samples": [],
+        },
+        "failures": [],
+    }
+    if not to_fetch:
+        summary["finished_at"] = _shanghai(now).isoformat()
+        return summary
+
+    eff_factory = client_factory or _default_tdx_client_factory
+    owns_client = client is None
+    active_client = client if client is not None else eff_factory()
+    holder = _ClientHolder(active_client, owns_client=owns_client, client_factory=eff_factory)
+    period_arg = _period_daily_arg()
+    none_arg = _adjust_none_arg()
+    qfq_arg = _adjust_qfq_arg()
+
+    pending_rows: list[dict[str, Any]] = []
+    try:
+        for idx, code in enumerate(to_fetch, 1):
+            stock_name, market = meta_by_code[code]
+            try:
+                raw_kline = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_kline",
+                    market,
+                    code,
+                    period=period_arg,
+                    count=target_bars,
+                    adjust=none_arg,
+                    retries=eff_retries,
+                    backoff_base=eff_backoff,
+                    sleep_fn=sleep_fn,
+                )
+                qfq_kline = _call_tdx_with_retry(
+                    holder,
+                    "get_stock_kline",
+                    market,
+                    code,
+                    period=period_arg,
+                    count=target_bars,
+                    adjust=qfq_arg,
+                    retries=eff_retries,
+                    backoff_base=eff_backoff,
+                    sleep_fn=sleep_fn,
+                )
+                normalized = _normalize_stock_kline(
+                    code,
+                    stock_name,
+                    market,
+                    _records_from_table(raw_kline),
+                    max_date=trade_date,
+                    qfq_records=_records_from_table(qfq_kline),
+                    trade_date=trade_date,
+                )
+                fetched_at = _shanghai(now)
+                for bar in normalized:
+                    bar_close_at = datetime(
+                        bar.trade_date.year,
+                        bar.trade_date.month,
+                        bar.trade_date.day,
+                        16,
+                        0,
+                        tzinfo=SHANGHAI,
+                    )
+                    avail_at = bar_close_at if fetched_at >= bar_close_at else fetched_at
+                    pending_rows.append(
+                        _stock_bar_to_db_row(source, bar, fetched_at, available_at=avail_at)
+                    )
+
+                audit = verify_stock_qfq_series(normalized)
+                qa = summary["qfq_audit"]
+                qa[audit.status] = int(qa.get(audit.status, 0)) + 1
+                if audit.active_bars >= 120:
+                    qa["ge_120_bars"] += 1
+                if audit.active_bars >= 180:
+                    qa["ge_180_bars"] += 1
+                if audit.ex_rights_dates and len(qa["ex_rights_samples"]) < 10:
+                    qa["ex_rights_samples"].append({
+                        "stock_code": code,
+                        "bars": audit.active_bars,
+                        "ex_rights_dates": list(audit.ex_rights_dates),
+                    })
+                if audit.status == QFQ_STATUS_ANOMALY and len(qa["anomaly_samples"]) < 10:
+                    qa["anomaly_samples"].append({
+                        "stock_code": code,
+                        "issues": list(audit.issues),
+                    })
+                summary["updated"] += 1
+            except Exception as exc:
+                summary["failed"] += 1
+                summary["failures"].append({
+                    "stock_code": code,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+
+            if pending_rows and (idx % max(1, int(chunk_size)) == 0 or idx == len(to_fetch)):
+                summary["bars_written"] += repo.upsert_stock_daily(pending_rows)
+                pending_rows.clear()
+    finally:
+        if pending_rows:
+            summary["bars_written"] += repo.upsert_stock_daily(pending_rows)
+            pending_rows.clear()
+        if owns_client:
+            _close_client_quietly(holder.client)
+        summary["finished_at"] = _shanghai(now).isoformat()
+
+    return summary
+

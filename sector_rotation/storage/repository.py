@@ -506,6 +506,123 @@ class SectorRepository:
             params,
         ).df()
 
+    def stock_daily_recent(
+        self,
+        source,
+        stock_codes,
+        *,
+        end_date,
+        max_bars=180,
+        as_of=None,
+    ):
+        """Load up to max_bars latest final daily bars per stock (ascending by date) for charting."""
+        cols = self._table_columns('stock_daily')
+        if not cols or max_bars < 1:
+            return {}
+        codes = sorted({str(code).strip() for code in stock_codes if str(code).strip()})
+        if not codes:
+            return {}
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        has_qfq = 'qfq_close' in cols
+        qfq_select = (
+            'qfq_open, qfq_high, qfq_low, qfq_close, adj_factor'
+            if has_qfq
+            else 'NULL AS qfq_open, NULL AS qfq_high, NULL AS qfq_low, NULL AS qfq_close, NULL AS adj_factor'
+        )
+        placeholders = ','.join('?' for _ in codes)
+        rows = self.db.execute(
+            f'''WITH ranked AS (
+                    SELECT stock_code, trade_date, stock_name, market,
+                           open, high, low, close, pre_close, pct_change,
+                           volume, amount, is_suspended,
+                           {qfq_select},
+                           ROW_NUMBER() OVER (PARTITION BY stock_code ORDER BY trade_date DESC) AS rn
+                    FROM stock_daily
+                    WHERE source=? AND status='final'
+                      AND trade_date <= ?
+                      AND stock_code IN ({placeholders})
+                      AND (? IS NULL OR (available_at IS NOT NULL AND available_at<=?))
+                )
+                SELECT stock_code, trade_date, stock_name, market,
+                       open, high, low, close, pre_close, pct_change,
+                       volume, amount, is_suspended,
+                       qfq_open, qfq_high, qfq_low, qfq_close, adj_factor
+                FROM ranked
+                WHERE rn <= ?
+                ORDER BY stock_code, trade_date ASC''',
+            [source, end_date, *codes, cutoff, cutoff, int(max_bars)],
+        ).fetchall()
+        grouped = {}
+        for row in rows:
+            day = row[1].date() if hasattr(row[1], 'date') else row[1]
+            grouped.setdefault(str(row[0]), []).append({
+                'stock_code': str(row[0]),
+                'trade_date': day,
+                'stock_name': row[2],
+                'market': int(row[3]) if row[3] is not None else None,
+                'open': float(row[4]) if row[4] is not None else None,
+                'high': float(row[5]) if row[5] is not None else None,
+                'low': float(row[6]) if row[6] is not None else None,
+                'close': float(row[7]) if row[7] is not None else None,
+                'pre_close': float(row[8]) if row[8] is not None else None,
+                'pct_change': float(row[9]) if row[9] is not None else None,
+                'volume': float(row[10]) if row[10] is not None else None,
+                'amount': float(row[11]) if row[11] is not None else None,
+                'is_suspended': bool(row[12]) if row[12] is not None else False,
+                'qfq_open': float(row[13]) if row[13] is not None else None,
+                'qfq_high': float(row[14]) if row[14] is not None else None,
+                'qfq_low': float(row[15]) if row[15] is not None else None,
+                'qfq_close': float(row[16]) if row[16] is not None else None,
+                'adj_factor': float(row[17]) if row[17] is not None else None,
+            })
+        return grouped
+
+    def stock_history_coverage(self, source, *, end_date=None, stock_codes=None, as_of=None):
+        """Return per-stock bar count, QFQ bar count, date span, market, and name."""
+        cols = self._table_columns('stock_daily')
+        if not cols:
+            return {}
+        cutoff = self._ensure_aware(as_of, 'as_of')
+        has_qfq = 'qfq_close' in cols
+        qfq_expr = 'COUNT(qfq_close)' if has_qfq else '0'
+        params = [source]
+        where_parts = ["source=?", "status='final'"]
+        if end_date is not None:
+            where_parts.append("trade_date <= ?")
+            params.append(end_date)
+        if stock_codes is not None:
+            codes = sorted({str(code).strip() for code in stock_codes if str(code).strip()})
+            if not codes:
+                return {}
+            where_parts.append(f"stock_code IN ({','.join('?' for _ in codes)})")
+            params.extend(codes)
+        where_parts.append("(? IS NULL OR (available_at IS NOT NULL AND available_at<=?))")
+        params.extend([cutoff, cutoff])
+        rows = self.db.execute(
+            f'''SELECT stock_code,
+                       COUNT(CASE WHEN close IS NOT NULL AND close > 0 THEN 1 END) AS bar_count,
+                       {qfq_expr} AS qfq_bar_count,
+                       MIN(trade_date) AS min_trade_date,
+                       MAX(trade_date) AS max_trade_date,
+                       arg_max(market, trade_date) AS market,
+                       arg_max(stock_name, trade_date) AS stock_name
+                FROM stock_daily
+                WHERE {' AND '.join(where_parts)}
+                GROUP BY stock_code''',
+            params,
+        ).fetchall()
+        out = {}
+        for code, bar_cnt, qfq_cnt, min_dt, max_dt, mkt, name in rows:
+            out[str(code)] = {
+                'bar_count': int(bar_cnt or 0),
+                'qfq_bar_count': int(qfq_cnt or 0),
+                'min_trade_date': min_dt.date() if hasattr(min_dt, 'date') else min_dt,
+                'max_trade_date': max_dt.date() if hasattr(max_dt, 'date') else max_dt,
+                'market': int(mkt) if mkt is not None else None,
+                'stock_name': str(name) if name is not None else None,
+            }
+        return out
+
     def upsert_sector_breadth(self, rows):
         """Atomically replace daily sector breadth metrics per (source, sector_type, trade_date)."""
         values = []

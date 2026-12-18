@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'benchmark-sync', 'select', 'regime', 'sector-capital'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'kline-backfill', 'benchmark-sync', 'select', 'regime', 'sector-capital'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -40,11 +40,22 @@ def main(argv=None):
         if command == 'members-sync':
             p.add_argument('--date', type=date.fromisoformat, default=datetime.now(SHANGHAI).date(), help='收盘交易日（YYYY-MM-DD）')
             p.add_argument('--calendar', type=Path, help='可选；含 trade_date 列的交易日 CSV，省略则使用在线交易日历')
-            p.add_argument('--bars', type=int, default=80, help='个股日线拉取根数（默认 80，满足≥60日次新与20日均线）')
+            p.add_argument('--bars', type=int, default=180, help='个股日线拉取根数（默认 180，满足 120 日 K 线与 MA60 预热）')
             p.add_argument('--raw-dir', type=Path, help='可选；保存当日点时成分股原始 JSON 快照目录')
             p.add_argument('--max-sectors', type=int, help='可选；仅调试用，限制每类采集板块数量')
             p.add_argument('--allow-intraday-probe', action='store_true', help='仅调试用，允许 16:00 前探测采集')
             p.add_argument('--full-refresh', action='store_true', help='跳过增量模式，强制全窗口重拉所有成分股日线与前复权序列')
+        if command == 'kline-backfill':
+            p.add_argument('--date', type=date.fromisoformat, default=datetime.now(SHANGHAI).date(), help='截止交易日（YYYY-MM-DD）')
+            p.add_argument('--bars', type=int, default=180, help='目标日线根数（默认 180 = 120 日展示 + 60 日均线预热）')
+            p.add_argument('--min-bars', type=int, help='可选；已达标判定阈值（默认 max(65, bars - 15)）')
+            p.add_argument('--db', type=Path, help='可选；指定 DuckDB 数据库路径（默认使用 Config.db_path）')
+            p.add_argument('--codes', help='可选；逗号分隔的个股代码白名单（如 000001,600519）')
+            p.add_argument('--limit', type=int, help='可选；本次最多回补的股票数量（断点续补友好）')
+            p.add_argument('--chunk-size', type=int, default=100, help='每批落库条数（默认 100）')
+            p.add_argument('--force', action='store_true', help='忽略已有根数与 QFQ 覆盖，强制重拉目标股票')
+            p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
+            p.add_argument('--output', type=Path, help='可选；输出回补与复权校验 JSON 报告路径')
         if command == 'benchmark-sync':
             p.add_argument('--code', default='000300', help='宽基指数代码（默认 000300 沪深300）')
             p.add_argument('--market', type=int, choices=[0, 1], default=1, help='市场代码（1=上交所，0=深交所；000300 用 1）')
@@ -136,6 +147,8 @@ def main(argv=None):
             _run_heat(repo, args, cfg, parser)
         elif args.command == 'members-sync':
             _run_members_sync(repo, args)
+        elif args.command == 'kline-backfill':
+            _run_kline_backfill(repo, args, cfg)
         elif args.command == 'select':
             _run_select(repo, args, cfg, parser)
         elif args.command == 'regime':
@@ -706,6 +719,7 @@ def _run_sector_capital(repo, args, cfg):
             extract_resonance_scores,
             render_standalone_sector_capital_html,
         )
+        from .services.stock_chart import build_stock_chart_bundle
 
         res_scores = extract_resonance_scores(repo=repo, trade_date=args.date, source=args.source)
         report_payload = build_sector_capital_report_payload(
@@ -715,8 +729,24 @@ def _run_sector_capital(repo, args, cfg):
             repo=repo,
             as_of=known_at,
         )
+        chart_codes = sorted((report_payload.get('stocks') or {}).keys())
+        stock_charts = (
+            build_stock_chart_bundle(
+                repo,
+                chart_codes,
+                trade_date=args.date,
+                as_of=known_at,
+                source=args.source,
+                max_bars=max(60, int(getattr(cfg, 'stock_chart_history_bars', 180))),
+                intraday_quotes=quotes_for_html if args.mode == 'intraday' else None,
+                report_status=args.mode,
+            )
+            if chart_codes
+            else None
+        )
         html_text = render_standalone_sector_capital_html(
             report_payload,
+            stock_charts=stock_charts,
             generated_at=known_at,
             source_note=f"CLI sector-capital ({args.source} · {args.mode})",
         )
@@ -798,6 +828,56 @@ def _run_sector_capital(repo, args, cfg):
                 f"均涨:{f'{eq:+.2f}%' if eq is not None else '—'} "
                 f"上涨比:{f'{ur * 100:.1f}%' if ur is not None else '—'}"
             )
+
+
+def _run_kline_backfill(repo, args, cfg):
+    from .services.members_sync import backfill_stock_chart_history
+
+    codes = None
+    if args.codes:
+        codes = [c.strip() for c in str(args.codes).split(',') if c.strip()]
+    try:
+        result = backfill_stock_chart_history(
+            repo,
+            trade_date=args.date,
+            bars=args.bars,
+            min_bars=args.min_bars,
+            stock_codes=codes,
+            limit=args.limit,
+            force=args.force,
+            chunk_size=args.chunk_size,
+            source=args.source,
+            config=cfg,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding='utf-8')
+    if args.as_json:
+        print(text)
+        return
+    audit = result.get('qfq_audit') or {}
+    audited_total = sum(
+        int(audit.get(k, 0))
+        for k in ('verified', 'verified_with_ex_rights', 'partial_qfq_fallback_raw', 'missing_qfq_raw_only', 'anomaly')
+    )
+    print(
+        f"K线回补完成 ({result.get('trade_date')}, 目标 {result.get('target_bars')} 日): "
+        f"候选 {result.get('candidates')} / 待补 {result.get('requested')} / "
+        f"本次回补 {result.get('updated')} / 跳过 {result.get('skipped_complete')} / "
+        f"失败 {result.get('failed')} / 写入 {result.get('bars_written')} 行"
+    )
+    print(
+        f"QFQ 复权校验 (已补 {audited_total} 只, ≥120日={audit.get('ge_120_bars', 0)}, ≥180日={audit.get('ge_180_bars', 0)}): "
+        f"通过={audit.get('verified', 0)} | 含除权通过={audit.get('verified_with_ex_rights', 0)} | "
+        f"部分回退={audit.get('partial_qfq_fallback_raw', 0)} | 缺失={audit.get('missing_qfq_raw_only', 0)} | "
+        f"异常={audit.get('anomaly', 0)}"
+    )
+    if result.get('failed'):
+        raise SystemExit(1)
 
 
 if __name__ == '__main__': main()

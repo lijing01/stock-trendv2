@@ -1369,6 +1369,7 @@ def render_report(
     selection: dict[str, Any] | None = None,
     market_regime: dict[str, Any] | None = None,
     sector_capital: dict[str, Any] | None = None,
+    stock_charts: dict[str, Any] | None = None,
 ) -> str:
     if report_status not in {"close", "intraday"}:
         raise ValueError("report_status 必须为 close 或 intraday")
@@ -1445,11 +1446,21 @@ def render_report(
             render_sector_capital_section,
         )
 
+        effective_charts = (
+            stock_charts if stock_charts is not None else sector_capital.get("stock_charts")
+        )
         sector_capital_section = render_sector_capital_section(
-            sector_capital, report_status=report_status
+            sector_capital,
+            report_status=report_status,
+            stock_charts=effective_charts,
         )
         sector_capital_css = SECTOR_CAPITAL_CSS
         sector_capital_js = SECTOR_CAPITAL_JS
+        if isinstance(effective_charts, Mapping):
+            from .stock_chart import STOCK_CHART_CSS, STOCK_CHART_JS
+
+            sector_capital_css += STOCK_CHART_CSS
+            sector_capital_js += STOCK_CHART_JS
     selection_section = (
         _render_selection_section(selection, report_status=report_status)
         if selection is not None
@@ -1581,6 +1592,7 @@ def generate_report(
     regime_output: Path | None = None,
     sector_capital: dict[str, Any] | None = None,
     sector_capital_output: Path | None = None,
+    stock_charts: dict[str, Any] | None = None,
 ) -> Path:
     dates, rankings, coverage = load_rankings(
         raw_dir, trading_days, as_of=as_of, include_as_of=include_as_of,
@@ -1595,6 +1607,7 @@ def generate_report(
         selection=selection,
         market_regime=market_regime,
         sector_capital=sector_capital,
+        stock_charts=stock_charts,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html, encoding="utf-8")
