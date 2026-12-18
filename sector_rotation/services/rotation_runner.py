@@ -880,9 +880,15 @@ def _ensure_market_capital_snapshot(
     try:
         existing = repo.market_capital_on_date(source, trade_date, as_of=now)
         has_market_cap = existing is not None and existing.get("main_net_amount") is not None
-        has_hy_cap = bool(repo.sector_capital_on_date(source, "industry", trade_date, as_of=now))
-        has_gn_cap = bool(repo.sector_capital_on_date(source, "concept", trade_date, as_of=now))
-        if has_market_cap and has_hy_cap and has_gn_cap:
+        # Cold-start snapshots may have persisted IDs as names, including in overlap peers.
+        def has_named_snapshot(sector_type: str) -> bool:
+            rows = repo.sector_capital_on_date(source, sector_type, trade_date, as_of=now)
+            return bool(rows) and all(
+                row.get("sector_name") and row["sector_name"] != row["sector_id"]
+                for row in rows
+            )
+
+        if has_market_cap and has_named_snapshot("industry") and has_named_snapshot("concept"):
             return {"written": False, "reason": "already_present"}
         return sync_market_capital_snapshot(
             repo,

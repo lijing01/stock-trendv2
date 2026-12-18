@@ -175,6 +175,26 @@ def test_members_sync_enforces_close_cutoff_and_persists_breadth(tmp_path):
                 {"code": "300001", "name": "创业B", "market": 0},
             ]
 
+        def get_stock_quotes_list(self, category, count=6500, fields=None):
+            return [
+                {
+                    "code": "600001", "name": "龙头A", "market": 1,
+                    "open": 12.3, "high": 12.5, "low": 12.2, "close": 12.4,
+                    "pre_close": 12.3, "vol": 10_000.0, "amount": 250_000.0,
+                    "main_net_amount": 10_000.0,
+                    "server_update_date": int(trade_day.strftime("%Y%m%d")),
+                    "server_update_time": 153300,
+                },
+                {
+                    "code": "300001", "name": "创业B", "market": 0,
+                    "open": 12.3, "high": 12.5, "low": 12.2, "close": 12.4,
+                    "pre_close": 12.3, "vol": 10_000.0, "amount": 250_000.0,
+                    "main_net_amount": 20_000.0,
+                    "server_update_date": int(trade_day.strftime("%Y%m%d")),
+                    "server_update_time": 153300,
+                },
+            ]
+
         def get_stock_kline(self, market, code, period=None, count=80, adjust=None):
             return [
                 {
@@ -215,6 +235,7 @@ def test_members_sync_enforces_close_cutoff_and_persists_breadth(tmp_path):
         assert summary["stocks_succeeded"] == 2
         assert summary["stocks_failed"] == 0
         assert summary["breadth_rows_written"] == 2
+        assert summary["sector_capital"]["written"] is True
         assert (tmp_path / "raw_snap" / f"members_GN_{trade_day.isoformat()}.json").is_file()
 
         members_df, pit_status = repo.sector_members_on_date("tdx", "concept", trade_day, as_of=close_now)
@@ -226,5 +247,10 @@ def test_members_sync_enforces_close_cutoff_and_persists_breadth(tmp_path):
         assert breadth_df.iloc[0]["up_ratio"] == pytest.approx(1.0)
         assert breadth_df.iloc[0]["vol_up_ratio"] == pytest.approx(1.0)
         assert breadth_df.iloc[0]["above_ma20_up_ratio"] == pytest.approx(1.0)
+
+        concept_capital = repo.sector_capital_on_date("tdx", "concept", trade_day, as_of=close_now)
+        industry_capital = repo.sector_capital_on_date("tdx", "industry", trade_day, as_of=close_now)
+        assert concept_capital[0]["sector_name"] == "AI算力"
+        assert industry_capital[0]["sector_name"] == "通信设备"
     finally:
         repo.close()

@@ -367,6 +367,28 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report(monkeypatch):
     assert payload["candidate_stocks"][0]["cluster_name"] == "AI算力"
     assert payload["candidate_stocks"][0]["industry_name"] == "通信设备"
 
+    independent_payload = build_dual_sector_selection(
+        trade_date=as_of,
+        trading_days=days,
+        concept_series=concepts,
+        industry_series=industries,
+        benchmark=bench,
+        concept_members=c_members,
+        industry_members=i_members,
+        stock_bars_by_code=stock_bars,
+        config=Config(
+            breadth_coverage_threshold=0.8,
+            weight_distortion_min_vol_up_ratio=0.0,
+            concept_persistence_min_count=6,
+        ),
+        pit_status="pit_exact",
+    )
+    assert independent_payload["candidate_stocks"] == []
+    assert [row["stock_code"] for row in independent_payload["independent_candidate_stocks"]] == ["600001"]
+    assert independent_payload["independent_candidate_stocks"][0]["pool_type"] == "independent_strength"
+    assert independent_payload["summary"]["qualifying_concept_cluster_count"] == 0
+    assert "概念侧没有同时通过" in independent_payload["resonance_empty_reason"]
+
     # Internal M3-A capture is complete, JSON-safe, and does not alter the public
     # report payload.  The ranked pool is frozen before the Top-N report slice.
     assert snapshot_capture["eligible"] is True
@@ -470,6 +492,17 @@ def test_layer1_stock_screener_filters_and_end_to_end_html_report(monkeypatch):
     assert "双板块共振簇 &amp; 强势候选股观察池（研究观察）" in html_close
     assert "真强龙头" in html_close
     assert "600001" in html_close
+
+    independent_html = render_report(
+        target_dates, dummy_rank, dummy_cov,
+        generated_at=datetime(as_of.year, as_of.month, as_of.day, 16, 35, tzinfo=TZ),
+        source_note="test",
+        report_status="close",
+        selection=independent_payload,
+    )
+    assert "独立强势股观察池（非双板块共振，共 1 只）" in independent_html
+    assert "概念侧没有同时通过" in independent_html
+    assert "真强龙头" in independent_html
 
     # Intraday report must show explicit isolation banner while keeping close selection
     html_intraday = render_report(

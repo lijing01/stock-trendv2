@@ -12,6 +12,28 @@ TZ = ZoneInfo("Asia/Shanghai")
 CALENDAR = [date(2026, 12, 7), date(2026, 12, 8)]
 
 
+@pytest.mark.parametrize("name,refresh", [("880567", True), ("海南自贸", False)])
+def test_reused_members_refresh_capital_with_placeholder_names(tmp_path, monkeypatch, name, refresh):
+    from sector_rotation.services import members_sync
+    from sector_rotation.storage.repository import SectorRepository
+
+    now = datetime(2026, 12, 8, 17, tzinfo=TZ)
+    monkeypatch.setattr(SectorRepository, "market_capital_on_date",
+                        lambda *a, **kw: {"main_net_amount": 0})
+    def rows(self, source, sector_type, trade_date, **kwargs):
+        if sector_type == "industry":
+            return [{"sector_id": "881432", "sector_name": "旅游"}]
+        return [{"sector_id": "880567", "sector_name": name}]
+
+    monkeypatch.setattr(SectorRepository, "sector_capital_on_date", rows)
+    monkeypatch.setattr(members_sync, "sync_market_capital_snapshot",
+                        lambda *a, **kw: {"written": True})
+    result = rotation_runner._ensure_market_capital_snapshot(
+        tmp_path / "test.duckdb", trade_date=now.date(), now=now, config=rotation_runner.Config()
+    )
+    assert result == ({"written": True} if refresh else {"written": False, "reason": "already_present"})
+
+
 def _write_cache(output, metadata, *, status, target, finished):
     content = b"cached report"
     output.write_bytes(content)

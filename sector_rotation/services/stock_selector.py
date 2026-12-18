@@ -1062,18 +1062,22 @@ def build_dual_sector_selection(
             pullback_max_retracement=cfg.stock_pullback_max_retracement,
         )
 
-    # Assemble ranked Layer-1 candidate observation pool from Quadrant I (dual_resonance)
+    # Assemble ranked Layer-1 candidate observation pools.  The strict pool keeps
+    # the dual-sector contract; the independent pool exposes strong stocks that
+    # passed Layer 1 but did not qualify for dual resonance.
     candidate_rows: list[dict[str, Any]] = []
+    independent_candidate_rows: list[dict[str, Any]] = []
     resonance_pool_rows: list[tuple[StockResonance, StockScreenResult]] = []
+    independent_pool_rows: list[tuple[StockResonance, StockScreenResult]] = []
     for code, res in resonance.stocks.items():
-        if res.quadrant != "dual_resonance":
-            continue
-        if res.lifecycle_window in AVOID_WINDOWS:
-            continue
         scr = stock_screens.get(code)
         if scr is None or not scr.passed:
             continue
-        resonance_pool_rows.append((res, scr))
+        if res.quadrant == "dual_resonance":
+            if res.lifecycle_window not in AVOID_WINDOWS:
+                resonance_pool_rows.append((res, scr))
+        else:
+            independent_pool_rows.append((res, scr))
 
     resonance_pool_rows.sort(
         key=lambda pair: (
@@ -1085,9 +1089,25 @@ def build_dual_sector_selection(
         )
     )
 
-    for rank_idx, (res, scr) in enumerate(resonance_pool_rows[: cfg.stock_max_candidates], 1):
-        candidate_rows.append({
+    independent_pool_rows.sort(
+        key=lambda pair: (
+            pair[1].stock_rs is None,
+            -(pair[1].stock_rs if pair[1].stock_rs is not None else -1e9),
+            -(pair[1].r5 if pair[1].r5 is not None else -1e9),
+            pair[0].stock_code,
+        )
+    )
+
+    def _candidate_row(
+        rank_idx: int,
+        res: StockResonance,
+        scr: StockScreenResult,
+        *,
+        pool_type: str,
+    ) -> dict[str, Any]:
+        return {
             "rank": rank_idx,
+            "pool_type": pool_type,
             "stock_code": res.stock_code,
             "stock_name": scr.stock_name,
             "quadrant": res.quadrant,
@@ -1135,7 +1155,15 @@ def build_dual_sector_selection(
                 else None
             ),
             "pit_status": res.pit_status,
-        })
+        }
+
+    for rank_idx, (res, scr) in enumerate(resonance_pool_rows[: cfg.stock_max_candidates], 1):
+        candidate_rows.append(_candidate_row(rank_idx, res, scr, pool_type="dual_resonance"))
+
+    for rank_idx, (res, scr) in enumerate(independent_pool_rows[: cfg.stock_max_candidates], 1):
+        independent_candidate_rows.append(
+            _candidate_row(rank_idx, res, scr, pool_type="independent_strength")
+        )
 
     # Attach lifecycle stage onto top concept clusters for reporting
     top_clusters_out: list[dict[str, Any]] = []
@@ -1155,6 +1183,29 @@ def build_dual_sector_selection(
         item = ind.to_dict()
         item["confirmed_stage"] = stage
         industry_leaders_out.append(item)
+
+    qualifying_cluster_count = sum(
+        cl.cluster_rank is not None
+        and cl.cluster_rank <= cfg.concept_top_n
+        and cl.persistence_passed
+        and cl.weight_distorted is not True
+        for cl in clustering.clusters
+    )
+    qualifying_industry_count = sum(
+        ind.in_top_pool and ind.weight_distorted is not True
+        for ind in industry_scores
+    )
+    if resonance.quadrant_counts.get("dual_resonance", 0) > 0:
+        resonance_empty_reason = None
+    elif qualifying_cluster_count == 0:
+        resonance_empty_reason = (
+            f"概念侧没有同时通过 Top{cfg.concept_top_n}、持续性与权重失真过滤的热点簇，"
+            "因此没有形成双板块共振。"
+        )
+    elif qualifying_industry_count == 0:
+        resonance_empty_reason = "行业侧没有通过 Top30% 与权重失真过滤的强势行业，因此没有形成双板块共振。"
+    else:
+        resonance_empty_reason = "概念强势簇与行业强势板块均存在，但其成分股没有交集，因此没有形成双板块共振。"
 
     distorted_sectors = [
         {
@@ -1283,6 +1334,9 @@ def build_dual_sector_selection(
             "weight_distorted_count": len(distorted_sectors),
             "dual_resonance_stock_count": resonance.quadrant_counts.get("dual_resonance", 0),
             "candidate_stock_count": len(candidate_rows),
+            "independent_candidate_stock_count": len(independent_candidate_rows),
+            "qualifying_concept_cluster_count": qualifying_cluster_count,
+            "qualifying_industry_count": qualifying_industry_count,
             "quadrant_labels": dict(QUADRANT_LABELS),
         },
         "concept_leaders": [sc.to_dict() for sc in concept_scores[: cfg.concept_top_n]],
@@ -1290,6 +1344,8 @@ def build_dual_sector_selection(
         "industry_leaders": industry_leaders_out,
         "weight_distorted_sectors": distorted_sectors,
         "candidate_stocks": candidate_rows,
+        "independent_candidate_stocks": independent_candidate_rows,
+        "resonance_empty_reason": resonance_empty_reason,
         "validation_checks": {
             "index_constituent_consistency": ic_check,
             "date_alignment": date_check,

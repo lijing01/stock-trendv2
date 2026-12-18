@@ -567,6 +567,8 @@ def _render_single_selection_view(
     pit_status = str(selection.get("pit_status") or "unknown")
     trade_date = str(selection.get("trade_date") or "无")
     candidates = list(selection.get("candidate_stocks") or [])
+    independent_candidates = list(selection.get("independent_candidate_stocks") or [])
+    resonance_empty_reason = str(selection.get("resonance_empty_reason") or "")
     distorted = list(selection.get("weight_distorted_sectors") or [])
     clusters = list(selection.get("concept_clusters") or [])
     concept_leaders = list(selection.get("concept_leaders") or [])
@@ -718,7 +720,8 @@ def _render_single_selection_view(
         f'<span><b>去重概念簇</b> {summary.get("dedup_cluster_count", 0)}</span>',
         f'<span><b>行业Top30%</b> {summary.get("industry_leader_count", 0)}</span>',
         f'<span><b>双板块共振股</b> {q_counts.get("dual_resonance", 0)}</span>',
-        f'<span><b>强势观察池</b> {len(candidates)}</span>',
+        f'<span><b>共振观察池</b> {len(candidates)}</span>',
+        f'<span><b>独立强势观察池</b> {len(independent_candidates)}</span>',
         f'<span>{escape(str(selection.get("research_status", "研究观察")))}</span>',
     ]
     if regime_summary_span:
@@ -777,11 +780,14 @@ def _render_single_selection_view(
         f"<li><b>行业强度 Top5：</b>{top_industries_text}。</li>",
         f'<li><b>研究声明：</b>{escape(str(selection.get("research_note") or "研究观察，不构成投资建议。"))}</li>',
     ]
+    if resonance_empty_reason:
+        detail_lines.insert(1, f'<li><b>共振为空原因：</b>{escape(resonance_empty_reason)}</li>')
     if validation_detail_li:
         detail_lines.append(validation_detail_li)
 
     if not candidates:
-        body_html = '<tr><td colspan="8" class="empty-note">当前无同时满足双板块共振、非规避阶段与个股量价强度的候选股。</td></tr>'
+        empty_text = resonance_empty_reason or "当前无同时满足双板块共振、非规避阶段与个股量价强度的候选股。"
+        body_html = f'<tr><td colspan="8" class="empty-note">{escape(empty_text)}</td></tr>'
     else:
         rows_html = []
         for idx, row in enumerate(candidates, 1):
@@ -838,6 +844,42 @@ def _render_single_selection_view(
             )
         body_html = "".join(rows_html)
 
+    if independent_candidates:
+        independent_rows = []
+        for idx, row in enumerate(independent_candidates, 1):
+            pattern_label = str(row.get("pattern_label") or "—")
+            independent_rows.append(
+                "<tr>"
+                f"<td>{idx}</td>"
+                f'<td class="left"><b>{escape(str(row.get("stock_name", row["stock_code"])))}</b>'
+                f'<small class="sub">{escape(str(row["stock_code"]))}</small></td>'
+                f'<td><span class="badge st-climax">{escape(str(row.get("quadrant_label") or "非共振"))}</span></td>'
+                f'<td class="left"><div class="cell-stack"><b>{escape(str(row.get("cluster_name") or "—"))}</b>'
+                f'<small class="sub">{escape(str(row.get("lifecycle_window_label") or "仅观察"))}</small></div></td>'
+                f'<td><div class="cell-stack"><span>{escape(str(row.get("industry_name") or "—"))}</span>'
+                f'<small class="sub">行业#{row.get("industry_rank") or "—"}</small></div></td>'
+                f'<td><div class="cell-stack"><b>RS {_fmt_num(row.get("stock_rs"), 1)}</b>'
+                f'<small class="sub">{_fmt_pct_span(row.get("r5"))} / {_fmt_pct_span(row.get("r10"))}</small></div></td>'
+                f'<td><div class="cell-stack"><span>{_fmt_pct_span(row.get("pct_change"))}</span>'
+                f'<small class="sub">{escape(pattern_label)}</small></div></td>'
+                "</tr>"
+            )
+        independent_body = "".join(independent_rows)
+    else:
+        independent_body = (
+            '<tr><td colspan="7" class="empty-note">当前没有通过个股量价强度筛选的非共振股票。</td></tr>'
+        )
+
+    independent_html = (
+        f'<details class="hs-details"><summary>独立强势股观察池（非双板块共振，共 {len(independent_candidates)} 只）</summary>'
+        '<div class="notice">本池仅展示通过个股量价强度筛选、但未形成双板块共振的股票。'
+        '按个股 RS、5 日收益依次排序，并受报告候选数量上限约束。</div>'
+        '<div class="table-wrap"><table class="hs-table"><thead><tr>'
+        '<th>#</th><th>个股</th><th>板块分类</th><th>所属热点簇</th><th>所属行业</th>'
+        f'<th>个股RS / 5·10日</th><th>{"盘中" if view_mode == "intraday" else "当日"} / 形态</th>'
+        f'</tr></thead><tbody>{independent_body}</tbody></table></div></details>'
+    )
+
     day_header = "盘中 / 形态与量价" if view_mode == "intraday" else "当日 / 形态与量价"
     return (
         f'{"".join(warnings)}'
@@ -848,6 +890,7 @@ def _render_single_selection_view(
         f"<th>#</th><th>个股</th><th>综合板块分</th><th>所属热点簇 / 关联概念</th>"
         f"<th>共振行业</th><th>共振窗口与阶段</th><th>个股RS / 5·10日</th><th>{day_header}</th>"
         f"</tr></thead><tbody>{body_html}</tbody></table></div>"
+        f"{independent_html}"
     )
 
 

@@ -86,6 +86,7 @@ python -m sector_rotation.services.rotation_runner
 - **交易日 15:00–16:00**：收盘待确认窗口，保留最近有效盘中或盘后报告。
 - **交易日 16:00 后（盘后）**：缺少当日完整 `pit_exact` 盘后报告时，自动串行执行 `benchmark-sync`（沪深 300）、`members-sync`（当日尚未同步时）与板块采集，原子发布 HTML、`*-hotspots.json`、`*-selection.json` 及 SHA256 校验元数据；刷新失败自动保留上一份有效报告。
 - 默认输出：`reports/sector-rotation-latest.html`（及同名 `.json`、`-hotspots.json`、`-selection.json`）。
+- 共振观察池（`candidate_stocks`）保留双板块共振、生命周期和个股强度筛选。没有共振股时，报告会说明筛选原因。独立强势股观察池（`independent_candidate_stocks`）单列通过个股量价筛选但未形成双板块共振的股票，按个股 RS、5 日收益率降序排列，默认最多展示 50 只，不计入共振池。
 
 #### M3-A 每日快照和选股有效性回顾
 

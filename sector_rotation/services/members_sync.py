@@ -860,6 +860,7 @@ def sync_members_and_stocks(
     }
 
     members_by_type_sector: dict[str, dict[str, list[str]]] = {}
+    sector_names_by_type: dict[str, dict[str, str]] = {}
     pending_member_rows_by_type: dict[str, list[dict[str, Any]]] = {}
     unique_stocks: dict[str, tuple[str | None, int]] = {}
 
@@ -885,6 +886,7 @@ def sync_members_and_stocks(
                 )
             selected_catalog = catalog_records[:max_sectors] if max_sectors is not None else catalog_records
             sector_members_map: dict[str, list[str]] = {}
+            sector_names_map: dict[str, str] = {}
             member_rows_to_store: list[dict[str, Any]] = []
             sector_failures: list[dict[str, Any]] = []
             snapshot_payload: dict[str, list[dict[str, Any]]] = {}
@@ -893,6 +895,10 @@ def sync_members_and_stocks(
                 sector_id = str(item.get("code", "")).strip()
                 if not sector_id:
                     continue
+                raw_sector_name = item.get("name")
+                sector_name = str(raw_sector_name).strip() if raw_sector_name is not None else ""
+                if sector_name and sector_name.lower() not in {"none", "nan"}:
+                    sector_names_map[sector_id] = sector_name
                 try:
                     raw_members = _call_tdx_with_retry(
                         holder,
@@ -937,6 +943,7 @@ def sync_members_and_stocks(
 
             pending_member_rows_by_type[sector_type] = member_rows_to_store
             members_by_type_sector[sector_type] = sector_members_map
+            sector_names_by_type[sector_type] = sector_names_map
             sectors_non_empty = sum(1 for codes in sector_members_map.values() if codes)
             summary["types"][sector_type] = {
                 "board_label": board_label,
@@ -1248,6 +1255,7 @@ def sync_members_and_stocks(
                     source=source,
                     quote_records=market_quote_records,
                     members_by_type=members_by_type_sector,
+                    sector_names_by_type=sector_names_by_type,
                     config=cfg,
                 )
                 summary["sector_capital"] = sc_res
