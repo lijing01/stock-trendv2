@@ -40,7 +40,7 @@ def _write_cache(output, metadata, *, status, target, finished):
     metadata.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": rotation_runner.REPORT_CACHE_SCHEMA_VERSION,
                 "report_status": status,
                 "target_date": target.isoformat(),
                 "finished_at": finished.isoformat(),
@@ -459,7 +459,7 @@ def test_auto_sync_close_upgrades_cached_missing_pit_report(tmp_path, monkeypatc
     output.write_bytes(html)
     metadata.write_text(
         json.dumps({
-            "schema_version": 1,
+            "schema_version": rotation_runner.REPORT_CACHE_SCHEMA_VERSION,
             "report_status": "close",
             "target_date": "2026-12-08",
             "finished_at": close_now.isoformat(),

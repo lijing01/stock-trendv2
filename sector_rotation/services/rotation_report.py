@@ -1026,6 +1026,162 @@ def _render_selection_review(selection: Mapping[str, Any]) -> str:
     )
 
 
+def _render_volume_price_watch_section(
+    watch: Mapping[str, Any] | None,
+    *,
+    has_stock_charts: bool = False,
+) -> str:
+    """Render independent Volume-Price Pattern Watchlist Top 20 section after selection_section and before footer."""
+    if not isinstance(watch, Mapping):
+        return ""
+
+    status = str(watch.get("status") or "unavailable")
+    display_date = str(watch.get("display_date") or watch.get("trade_date") or "—")
+    is_intraday_est = bool(watch.get("is_intraday_estimate"))
+    summary = watch.get("summary") or {}
+    items = list(watch.get("items") or [])
+    min_score = float(watch.get("min_display_score") or 70.0)
+    raw_qt = str(watch.get("quote_time") or "")
+    qt_short = raw_qt[11:19] if len(raw_qt) >= 19 else raw_qt
+
+    if status == "unavailable":
+        status_badge = '<span class="badge st-unknown">暂不可用</span>'
+    elif status == "close_fallback_early_intraday":
+        status_badge = f'<span class="badge st-climax">昨收榜 · {escape(display_date)}</span>'
+    elif is_intraday_est:
+        status_badge = f'<span class="badge st-ferment">盘中预估 · {escape(qt_short or "实时")}</span>'
+    else:
+        status_badge = f'<span class="badge st-launch">盘后确认 · {escape(display_date)}</span>'
+
+    banners: list[str] = []
+    if status == "unavailable":
+        reason = str(watch.get("unavailable_reason") or "当前缺少有效行情或成交量单位无法核验，量价形态观察榜暂不可用。")
+        banners.append(f'<div class="warn-box"><b>量价形态观察榜暂不可用</b>{escape(reason)}</div>')
+    elif status == "close_fallback_early_intraday":
+        fb_reason = str(
+            watch.get("fallback_reason")
+            or f"开盘交易不足 30 分钟，仅展示 {display_date} 昨收确认量价形态观察榜。"
+        )
+        banners.append(f'<div class="notice"><b>开盘初期保护</b>{escape(fb_reason)}</div>')
+    elif is_intraday_est:
+        elapsed = watch.get("elapsed_minutes")
+        factor = watch.get("projection_factor")
+        banners.append(
+            f'<div class="notice"><b>盘中预估说明</b>'
+            f"采集时间 {escape(qt_short or '实时')} · 已交易 {float(elapsed or 0):.0f}/240 分钟"
+            f"（累计成交量按 {float(factor or 1):.2f}x 线性估算全天量，仅内存计算不写回日线；"
+            f"线性估量受早尾盘成交分布影响，请与盘后确认分开观察）。</div>"
+        )
+
+    summary_html = (
+        '<div class="hs-summary">'
+        f'<span><b>日期</b> {escape(display_date)}</span>'
+        f'<span><b>A类命中</b> {int(summary.get("hit_a_count") or 0)}</span>'
+        f'<span><b>B类命中</b> {int(summary.get("hit_b_count") or 0)}</span>'
+        f'<span><b>双命中</b> {int(summary.get("both_hit_count") or 0)}</span>'
+        f'<span><b>去重命中</b> {int(summary.get("dedup_hit_count") or 0)}</span>'
+        f'<span><b>过线(≥{min_score:.0f}分)</b> {int(summary.get("passed_threshold_count") or 0)}</span>'
+        f'<span><b>实际展示</b> {int(summary.get("displayed_count") or len(items))} / {int(watch.get("top_n") or 20)}</span>'
+        '<span><b>候选池</b> '
+        f'{int(summary.get("eligible_stocks") or 0)} / {int(summary.get("total_stocks") or 0)}</span>'
+        "</div>"
+    )
+
+    body_html = ""
+    if status == "unavailable":
+        body_html = ""
+    elif not items:
+        body_html = (
+            '<div class="table-wrap"><p class="empty-note">'
+            f"今日暂无达到 {min_score:.0f} 分展示线的量价形态标的（两类形态共享 Top 20，允许空榜，不足不补）。"
+            "</p></div>"
+        )
+    else:
+        rows_html: list[str] = []
+        for idx, item in enumerate(items, 1):
+            rank = int(item.get("rank") or idx)
+            code = str(item.get("stock_code") or "")
+            name = str(item.get("stock_name") or code)
+            pat_key = str(item.get("pattern_key") or "")
+            pat_label = str(item.get("pattern_label") or pat_key)
+            pat_cls = (
+                "role-cand"
+                if pat_key == "A+B"
+                else ("role-launch" if pat_key == "A" else "role-basic")
+            )
+            score = float(item.get("score") or 0.0)
+            pct = item.get("pct_change")
+            if pct is not None:
+                pct_val = float(pct) * 100.0
+                pct_cls = "up-txt" if pct_val > 0 else ("down-txt" if pct_val < 0 else "flat-txt")
+                pct_html = f'<span class="{pct_cls}">{pct_val:+.2f}%</span>'
+            else:
+                pct_html = "—"
+
+            vol_ratio = item.get("vol_ratio")
+            vol_ratio_txt = f"{float(vol_ratio):.2f}x" if vol_ratio is not None else "—"
+            days_txt = str(item.get("days_label") or "—")
+            pb_vr = item.get("pullback_vol_ratio")
+            pb_vr_txt = f"{float(pb_vr):.2f}" if pb_vr is not None else "—"
+            retr = item.get("retracement")
+            retr_txt = f"{float(retr) * 100:.1f}%" if retr is not None else "—"
+            industry_txt = str(item.get("industry_name") or "未知")
+            reason_txt = str(item.get("reason") or "—")
+
+            if has_stock_charts:
+                stock_cell = (
+                    f'<button type="button" class="vp-stock-btn" '
+                    f'data-stock-code="{escape(code)}" data-stock-name="{escape(name)}" '
+                    f'title="点击查看 {escape(name)}({escape(code)}) K线图">'
+                    f'<b>{escape(name)}</b><small>{escape(code)}</small></button>'
+                )
+            else:
+                stock_cell = (
+                    f'<div class="cell-stack"><b>{escape(name)}</b>'
+                    f'<small class="sub">{escape(code)}</small></div>'
+                )
+
+            rows_html.append(
+                f'<tr class="vp-watch-row" data-rank="{rank}" '
+                f'data-stock-code="{escape(code)}" data-stock-name="{escape(name)}" '
+                f'data-pattern="{escape(pat_key)}">'
+                f"<th>{rank}</th>"
+                f'<td class="left">{stock_cell}</td>'
+                f'<td><span class="role {pat_cls}">{escape(pat_label)}</span></td>'
+                f"<td><b>{score:.1f}</b></td>"
+                f"<td>{pct_html}</td>"
+                f"<td>{escape(vol_ratio_txt)}</td>"
+                f"<td>{escape(days_txt)}</td>"
+                f"<td>{escape(pb_vr_txt)}</td>"
+                f"<td>{escape(retr_txt)}</td>"
+                f"<td>{escape(industry_txt)}</td>"
+                f'<td class="left">{escape(reason_txt)}</td>'
+                "</tr>"
+            )
+
+        body_html = (
+            '<div class="table-wrap"><table class="hs-table vp-watch-table" id="vp-watch-table">'
+            "<thead><tr>"
+            "<th>排名</th><th>股票</th><th>形态</th><th>分数</th><th>涨跌幅</th>"
+            "<th>放量倍数</th><th>背景/回调天数</th><th>缩量比</th><th>回撤比例</th>"
+            "<th>行业</th><th>入选理由</th>"
+            f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>'
+        )
+
+    note_txt = str(watch.get("note") or "以下参数为首轮回放假设，优先分仅用于排序，未经收益验证。")
+    return (
+        '<section class="hotspots-block" id="volume-price-watch">'
+        '<div class="hs-head"><h2>量价形态观察榜 Top 20（研究观察）</h2>'
+        f"{status_badge}</div>"
+        f'{"".join(banners)}'
+        f"{summary_html}"
+        f"{body_html}"
+        f'<p class="research-note">{escape(note_txt)}'
+        + (" · 点击表格中任意股票可展开日K线与均线图。" if has_stock_charts and items else "")
+        + "</p></section>"
+    )
+
+
 def _render_selection_section(
     selection: Mapping[str, Any],
     *,
@@ -1482,6 +1638,16 @@ def render_report(
     sector_capital_section = ""
     sector_capital_css = ""
     sector_capital_js = ""
+    effective_charts: Mapping[str, Any] | None = (
+        stock_charts
+        if isinstance(stock_charts, Mapping)
+        else (
+            sector_capital.get("stock_charts")
+            if isinstance(sector_capital, Mapping) and isinstance(sector_capital.get("stock_charts"), Mapping)
+            else None
+        )
+    )
+    standalone_chart_drawer = ""
     if sector_capital is not None:
         from .sector_capital_report import (
             SECTOR_CAPITAL_CSS,
@@ -1489,9 +1655,6 @@ def render_report(
             render_sector_capital_section,
         )
 
-        effective_charts = (
-            stock_charts if stock_charts is not None else sector_capital.get("stock_charts")
-        )
         sector_capital_section = render_sector_capital_section(
             sector_capital,
             report_status=report_status,
@@ -1504,10 +1667,29 @@ def render_report(
 
             sector_capital_css += STOCK_CHART_CSS
             sector_capital_js += STOCK_CHART_JS
+    elif isinstance(effective_charts, Mapping):
+        from .stock_chart import (
+            STOCK_CHART_CSS,
+            STOCK_CHART_JS,
+            render_stock_chart_drawer,
+        )
+
+        standalone_chart_drawer = render_stock_chart_drawer(effective_charts)
+        sector_capital_css = STOCK_CHART_CSS
+        sector_capital_js = STOCK_CHART_JS
     selection_section = (
         _render_selection_section(selection, report_status=report_status)
         if selection is not None
         else ""
+    )
+    vp_watch_payload = (
+        selection.get("volume_price_watch")
+        if isinstance(selection, Mapping)
+        else None
+    )
+    volume_price_watch_section = _render_volume_price_watch_section(
+        vp_watch_payload,
+        has_stock_charts=isinstance(effective_charts, Mapping),
     )
 
     hotspot_footer = ""
@@ -1585,6 +1767,8 @@ footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:900
 {"".join(sections)}
 {sector_capital_section}
 {selection_section}
+{volume_price_watch_section}
+{standalone_chart_drawer}
 <footer>报告状态：{status_label} · 生成时间：{format_time(generated_at)}{" · " + collection_note if collection_note else ""} · {escape(source_note)}{hotspot_footer}</footer>
 </main><script>
 document.querySelectorAll('.tabs button[data-target]').forEach(b=>b.addEventListener('click',()=>{{

@@ -26,6 +26,7 @@ from .data_validation import (
 )
 
 
+REPORT_CACHE_SCHEMA_VERSION = 2
 CACHE_TTL = timedelta(minutes=5)
 OPEN_TIME = time(9, 30)
 CLOSE_TIME = time(15)
@@ -76,7 +77,7 @@ def valid_cached_report(
     if not metadata or not output.is_file():
         return None
     if (
-        metadata.get("schema_version") != 1
+        metadata.get("schema_version") != REPORT_CACHE_SCHEMA_VERSION
         or metadata.get("report_status") != report_status
         or metadata.get("target_date") != target_date.isoformat()
         or _parse_finished_at(metadata) is None
@@ -1072,6 +1073,110 @@ def _build_sector_capital_report(
         repo.close()
 
 
+def _build_volume_price_watch(
+    *,
+    db_path: Path | None,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    close_selection_path: Path,
+    intraday_snapshot: Any | None = None,
+    source: str = "tdx",
+) -> dict[str, Any]:
+    """Build Top 20 volume-price watchlist strictly read-only from same-batch DB & shared intraday snapshot."""
+    from .volume_price_watch import (
+        make_unavailable_watch_payload,
+        resolve_volume_price_watch,
+    )
+
+    if db_path is None or not db_path.is_file():
+        return make_unavailable_watch_payload(
+            trade_date=target_date,
+            report_status=report_status,
+            reason="本地 DuckDB 不可用，量价形态观察榜暂不可用。",
+            known_at=finished_at,
+        )
+
+    from ..cli import _df_to_members_map, _df_to_stock_bars
+    from ..storage.repository import SectorRepository
+
+    close_baseline_watch: dict[str, Any] | None = None
+    if report_status == "intraday":
+        close_sel_meta = _read_metadata(close_selection_path)
+        if isinstance(close_sel_meta, dict):
+            raw_vp = close_sel_meta.get("volume_price_watch")
+            if isinstance(raw_vp, dict) and raw_vp.get("status") in ("ready", "empty"):
+                close_baseline_watch = raw_vp
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        if report_status == "close":
+            hist_days = [d for d in calendar if d <= target_date][-95:]
+            members_day: date | None = target_date
+        else:
+            hist_days = [d for d in calendar if d < target_date][-95:]
+            members_day = repo.latest_pit_members_date(
+                source,
+                "industry",
+                on_or_before=target_date,
+                as_of=finished_at,
+            )
+
+        stock_df = repo.stock_daily_history(source, hist_days, as_of=finished_at)
+        stock_bars = _df_to_stock_bars(stock_df) if not stock_df.empty else {}
+
+        industry_members: dict[str, list[str]] | None = None
+        industry_names: dict[str, str] | None = None
+        if members_day is not None:
+            i_df, i_pit = repo.sector_members_on_date(
+                source,
+                "industry",
+                members_day,
+                as_of=finished_at,
+                allow_static_members_replay=False,
+            )
+            if i_pit != "missing_pit_members" and not i_df.empty:
+                industry_members = _df_to_members_map(i_df)
+                industry_names = repo.sector_catalog_map(
+                    source, "industry", as_of_date=members_day
+                ) or repo.sector_catalog_map(source, "industry")
+
+        intraday_quotes = (
+            getattr(intraday_snapshot, "stock_quotes", None)
+            if (report_status == "intraday" and intraday_snapshot is not None)
+            else None
+        )
+        quote_time = (
+            getattr(intraday_snapshot, "quote_time", None)
+            if (report_status == "intraday" and intraday_snapshot is not None)
+            else None
+        ) or finished_at
+
+        return resolve_volume_price_watch(
+            stock_bars,
+            calendar,
+            as_of=target_date,
+            report_status=report_status,
+            known_at=finished_at,
+            industry_members=industry_members,
+            industry_names=industry_names,
+            intraday_quotes=intraday_quotes,
+            quote_time=quote_time,
+            close_baseline_watch=close_baseline_watch,
+        )
+    except Exception as exc:
+        return make_unavailable_watch_payload(
+            trade_date=target_date,
+            report_status=report_status,
+            reason=f"量价形态观察榜计算异常：{exc}",
+            known_at=finished_at,
+        )
+    finally:
+        repo.close()
+
+
 def _build_stock_charts(
     *,
     db_path: Path | None,
@@ -1101,6 +1206,13 @@ def _build_stock_charts(
                 c = str(item.get("stock_code") or item.get("code") or "").strip()
                 if c:
                     codes.add(c)
+        vp_watch = selection.get("volume_price_watch")
+        if isinstance(vp_watch, dict):
+            for item in vp_watch.get("items") or ():
+                if isinstance(item, dict):
+                    c = str(item.get("stock_code") or item.get("code") or "").strip()
+                    if c:
+                        codes.add(c)
     if not codes:
         return None
 
@@ -1826,6 +1938,33 @@ def run(
             selection=selection,
             snapshot_capture=capture,
         )
+        volume_price_watch: dict[str, Any] | None = None
+        if selection is not None:
+            try:
+                volume_price_watch = _build_volume_price_watch(
+                    db_path=effective_db_path,
+                    calendar=calendar_values,
+                    target_date=decision.target_date,
+                    report_status=decision.report_status,
+                    finished_at=finished_at,
+                    config=cfg,
+                    close_selection_path=resolved_close_selection,
+                    intraday_snapshot=intraday_snap_for_regime,
+                )
+            except Exception as exc:
+                from .volume_price_watch import make_unavailable_watch_payload
+
+                volume_price_watch = make_unavailable_watch_payload(
+                    trade_date=decision.target_date,
+                    report_status=decision.report_status,
+                    reason=f"量价形态观察榜生成失败：{exc}",
+                    known_at=finished_at,
+                )
+            selection["volume_price_watch"] = volume_price_watch
+
+        has_watch_items = bool(
+            isinstance(volume_price_watch, dict) and (volume_price_watch.get("items") or [])
+        )
         stock_charts = (
             _build_stock_charts(
                 db_path=effective_db_path,
@@ -1837,7 +1976,7 @@ def run(
                 selection=selection,
                 intraday_snapshot=intraday_snap_for_regime,
             )
-            if sector_capital is not None
+            if (sector_capital is not None or has_watch_items)
             else None
         )
 
@@ -1943,7 +2082,7 @@ def run(
             )
         html_bytes = html.encode("utf-8")
         metadata: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": REPORT_CACHE_SCHEMA_VERSION,
             "report_status": decision.report_status,
             "target_date": decision.target_date.isoformat(),
             "started_at": summary["started_at"],
@@ -1965,6 +2104,19 @@ def run(
             metadata["db_path"] = str(effective_db_path)
         if sector_capital_summary is not None:
             metadata["sector_capital_summary"] = sector_capital_summary
+        if volume_price_watch is not None:
+            vp_sum = volume_price_watch.get("summary") or {}
+            metadata["volume_price_watch_summary"] = {
+                "status": volume_price_watch.get("status"),
+                "display_date": volume_price_watch.get("display_date"),
+                "is_intraday_estimate": bool(volume_price_watch.get("is_intraday_estimate")),
+                "hit_a_count": int(vp_sum.get("hit_a_count") or 0),
+                "hit_b_count": int(vp_sum.get("hit_b_count") or 0),
+                "both_hit_count": int(vp_sum.get("both_hit_count") or 0),
+                "dedup_hit_count": int(vp_sum.get("dedup_hit_count") or 0),
+                "passed_threshold_count": int(vp_sum.get("passed_threshold_count") or 0),
+                "displayed_count": int(vp_sum.get("displayed_count") or 0),
+            }
         if stock_charts is not None and isinstance(stock_charts.get("summary"), dict):
             metadata["stock_charts_summary"] = stock_charts["summary"]
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]

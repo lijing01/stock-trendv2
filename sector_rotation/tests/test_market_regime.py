@@ -708,7 +708,7 @@ def test_rotation_runner_blocks_on_lagging_core_index_and_preserves_old_report(t
     import hashlib
     metadata.write_text(
         json.dumps({
-            "schema_version": 1,
+            "schema_version": rotation_runner.REPORT_CACHE_SCHEMA_VERSION,
             "report_status": "close",
             "target_date": days[-2].isoformat(),
             "finished_at": datetime(days[-2].year, days[-2].month, days[-2].day, 16, 10, tzinfo=SHANGHAI).isoformat(),

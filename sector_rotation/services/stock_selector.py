@@ -198,6 +198,70 @@ def _quantile(values: Sequence[float], q: float) -> float | None:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
+@dataclass(frozen=True)
+class SurgePullbackWindow:
+    peak_idx: int
+    peak_close: float
+    base_idx: int
+    base_close: float
+    pullback_days: int
+    surge_return: float
+
+
+def locate_surge_pullback_window(
+    by_day: Mapping[date, StockDailyBar],
+    days: Sequence[date],
+    *,
+    pullback_max_days: int = 5,
+    surge_lookback_days: int = 5,
+) -> SurgePullbackWindow | None:
+    """Locate stage peak in [T - pullback_max_days, T - 1] and surge base in [peak - surge_lookback_days, peak - 1].
+
+    Ties on equal closing price break in favor of the most recent trading day.
+    Shared by both original Layer-1 pullback (amount-based) and M4 volume-price watch Path B (volume-based).
+    """
+    t_idx = len(days) - 1
+    if t_idx < 2 or pullback_max_days < 1 or surge_lookback_days < 1:
+        return None
+
+    peak_start = max(1, t_idx - pullback_max_days)
+    peak_idx: int | None = None
+    peak_close: float | None = None
+    for idx in range(peak_start, t_idx):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            continue
+        c = _finite_pos(bar.eff_close)
+        if c is not None and (peak_close is None or c >= peak_close):
+            peak_close = c
+            peak_idx = idx
+    if peak_idx is None or peak_close is None:
+        return None
+
+    base_start = max(0, peak_idx - surge_lookback_days)
+    base_idx: int | None = None
+    base_close: float | None = None
+    for idx in range(base_start, peak_idx):
+        bar = by_day.get(days[idx])
+        if bar is None or bar.is_suspended:
+            continue
+        c = _finite_pos(bar.eff_close)
+        if c is not None and (base_close is None or c <= base_close):
+            base_close = c
+            base_idx = idx
+    if base_idx is None or base_close is None or peak_close <= base_close:
+        return None
+
+    return SurgePullbackWindow(
+        peak_idx=peak_idx,
+        peak_close=peak_close,
+        base_idx=base_idx,
+        base_close=base_close,
+        pullback_days=t_idx - peak_idx,
+        surge_return=peak_close / base_close - 1.0,
+    )
+
+
 def _evaluate_surge_pullback(
     by_day: Mapping[date, StockDailyBar],
     days: Sequence[date],
@@ -224,42 +288,21 @@ def _evaluate_surge_pullback(
         return _PullbackEvaluation(False)
 
     t_idx = len(days) - 1
-    if t_idx < 2 or pullback_max_days < 1 or surge_lookback_days < 1:
+    window = locate_surge_pullback_window(
+        by_day,
+        days,
+        pullback_max_days=pullback_max_days,
+        surge_lookback_days=surge_lookback_days,
+    )
+    if window is None or close_val >= window.peak_close:
         return _PullbackEvaluation(False)
 
-    # 1. Locate stage peak in [T - pullback_max_days, T - 1]
-    peak_start = max(1, t_idx - pullback_max_days)
-    peak_idx: int | None = None
-    peak_close: float | None = None
-    for idx in range(peak_start, t_idx):
-        bar = by_day.get(days[idx])
-        if bar is None or bar.is_suspended:
-            continue
-        c = _finite_pos(bar.eff_close)
-        if c is not None and (peak_close is None or c >= peak_close):
-            peak_close = c
-            peak_idx = idx
-    if peak_idx is None or peak_close is None or close_val >= peak_close:
-        return _PullbackEvaluation(False)
-
-    pullback_days = t_idx - peak_idx
-
-    # 2. Locate surge base in [peak_idx - surge_lookback_days, peak_idx - 1]
-    base_start = max(0, peak_idx - surge_lookback_days)
-    base_idx: int | None = None
-    base_close: float | None = None
-    for idx in range(base_start, peak_idx):
-        bar = by_day.get(days[idx])
-        if bar is None or bar.is_suspended:
-            continue
-        c = _finite_pos(bar.eff_close)
-        if c is not None and (base_close is None or c <= base_close):
-            base_close = c
-            base_idx = idx
-    if base_idx is None or base_close is None or peak_close <= base_close:
-        return _PullbackEvaluation(False)
-
-    surge_return = peak_close / base_close - 1.0
+    peak_idx = window.peak_idx
+    peak_close = window.peak_close
+    base_idx = window.base_idx
+    base_close = window.base_close
+    pullback_days = window.pullback_days
+    surge_return = window.surge_return
     retracement = (peak_close - close_val) / (peak_close - base_close)
     if surge_return < surge_min_return or retracement > pullback_max_retracement:
         return _PullbackEvaluation(

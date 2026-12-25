@@ -620,8 +620,11 @@ def render_stock_chart_drawer(
 
 
 STOCK_CHART_CSS = """
-.cap-leader-btn{border:0;background:transparent;padding:1px 4px;border-radius:4px;font:inherit;color:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:2px}
-.cap-leader-btn:hover{background:#e2e8f0}
+.cap-leader-btn,.vp-stock-btn{border:0;background:transparent;padding:1px 4px;border-radius:4px;font:inherit;color:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;text-align:left}
+.cap-leader-btn:hover,.vp-stock-btn:hover{background:#e2e8f0}
+.vp-stock-btn{flex-direction:column;align-items:flex-start;gap:1px}
+.vp-stock-btn b{font-weight:600;color:var(--ink)}
+.vp-stock-btn small{color:var(--muted);font-size:12px}
 .kchart-drawer{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);width:min(1080px,calc(100vw - 24px));max-height:84vh;overflow:auto;background:#fff;border:1px solid #cbd5e1;border-top:3px solid #172033;border-radius:14px;box-shadow:0 18px 46px rgba(15,23,42,.22);padding:12px 16px 12px;z-index:960}
 .kchart-drawer[hidden]{display:none}
 .kchart-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
@@ -656,7 +659,7 @@ STOCK_CHART_JS = """
   const drawer = document.getElementById('stock-chart-drawer');
   const capRoot = document.getElementById('sector-capital-monitor');
   const canvas = document.getElementById('stock-chart-canvas');
-  if (!payloadEl || !drawer || !capRoot || !canvas) return;
+  if (!payloadEl || !drawer || !canvas) return;
 
   let ENVELOPE = null;
   try { ENVELOPE = JSON.parse(payloadEl.textContent || '{}'); } catch (e) { return; }
@@ -830,7 +833,7 @@ STOCK_CHART_JS = """
     if (sourceRow) {
       const tbody = sourceRow.closest('tbody');
       if (tbody) {
-        tbody.querySelectorAll('tr.cap-stock-row').forEach(tr => {
+        tbody.querySelectorAll('tr.cap-stock-row, tr.vp-watch-row').forEach(tr => {
           const c = tr.dataset.stockCode;
           if (c) { codes.push(c); names[c] = tr.dataset.stockName || c; }
         });
@@ -1174,23 +1177,39 @@ STOCK_CHART_JS = """
   }
 
   // 1. Listen to M4-3 constituent stock row selection event
-  capRoot.addEventListener('sector-capital:stock-select', ev => {
-    const d = ev.detail || {};
-    const activeRow = capRoot.querySelector('tr.cap-stock-row.selected[data-stock-code="' + CSS.escape(d.stockCode || '') + '"]');
-    openStockChart(d.stockCode, d.stockName, d.sectorKey, d.viewKey, activeRow);
-  });
+  if (capRoot) {
+    capRoot.addEventListener('sector-capital:stock-select', ev => {
+      const d = ev.detail || {};
+      const activeRow = capRoot.querySelector('tr.cap-stock-row.selected[data-stock-code="' + CSS.escape(d.stockCode || '') + '"]');
+      openStockChart(d.stockCode, d.stockName, d.sectorKey, d.viewKey, activeRow);
+    });
 
-  // 2. Listen to clickable leader chips on sector cards
-  capRoot.addEventListener('click', ev => {
-    const leaderBtn = ev.target.closest('.cap-leader-btn[data-stock-code]');
-    if (!leaderBtn) return;
-    const card = leaderBtn.closest('.cap-card');
+    // 2. Listen to clickable leader chips on sector cards
+    capRoot.addEventListener('click', ev => {
+      const leaderBtn = ev.target.closest('.cap-leader-btn[data-stock-code]');
+      if (!leaderBtn) return;
+      const card = leaderBtn.closest('.cap-card');
+      openStockChart(
+        leaderBtn.dataset.stockCode,
+        leaderBtn.dataset.stockName,
+        card ? card.dataset.sectorKey : null,
+        card ? card.dataset.viewKey : null,
+        null,
+      );
+    });
+  }
+
+  // 2b. Listen to clickable stock buttons in Volume-Price Watchlist table
+  document.addEventListener('click', ev => {
+    const vpBtn = ev.target.closest('.vp-stock-btn[data-stock-code]');
+    if (!vpBtn) return;
+    const row = vpBtn.closest('tr.vp-watch-row');
     openStockChart(
-      leaderBtn.dataset.stockCode,
-      leaderBtn.dataset.stockName,
-      card ? card.dataset.sectorKey : null,
-      card ? card.dataset.viewKey : null,
+      vpBtn.dataset.stockCode,
+      vpBtn.dataset.stockName,
       null,
+      null,
+      row,
     );
   });
 

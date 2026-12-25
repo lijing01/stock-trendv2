@@ -956,3 +956,85 @@ def test_layer1_surge_pullback_pattern_accepts_and_rejects_edge_cases():
     assert "回踩2日 撤27% 缩0.42x" in html
     assert "观察池形态分布" in html
 
+
+def test_layer1_regression_rs_exclusions_and_shared_stage_window():
+    """Step-1 regression guard: original amount-based pullback, Stock RS, exclusions, and tie-breaking."""
+    from sector_rotation.services.stock_selector import locate_surge_pullback_window
+
+    days = _days(70)
+    as_of = days[-1]
+
+    # 1. Verify locate_surge_pullback_window picks the MOST RECENT day on equal peak/base closes
+    tie_closes = [10.0] * 62 + [10.0, 10.0, 10.5, 11.5, 11.5, 11.3, 11.2, 11.1]
+    tie_bars = _custom_stock_bars("601900", "同价最近日测试", days, tie_closes, [2.0e8] * 70)
+    by_day = {b.trade_date: b for b in tie_bars}
+    win = locate_surge_pullback_window(by_day, days)
+    assert win is not None
+    assert win.peak_idx == 66  # idx 65 & 66 both 11.5 -> picks most recent (66)
+    assert win.base_idx == 63  # idx 61, 62, 63 all 10.0 in [61..65] -> picks most recent (63)
+    assert win.pullback_days == 3
+
+    # 2. Verify original screen_strong_stocks excluded_counts, Stock RS ordering, and amount-based pullback
+    stock_bars: dict[str, list[StockDailyBar]] = {}
+    # 10 tradable stocks with distinct liquidity & returns
+    for i in range(10):
+        code = f"002{i:03d}"
+        slope = -0.002 + i * 0.0008  # monotonically increasing R5/R10
+        base_amt = 1.0e8 + i * 0.5e8
+        stock_bars[code] = _stock_series(code, f"正常股{i}", days, slope=slope, base_amount=base_amt)
+
+    # Excluded cases covering every single excluded_counts bucket:
+    # a) missing_bar (no bar on as_of)
+    stock_bars["003001"] = _stock_series("003001", "缺当日", days[:-1], slope=0.002, base_amount=3e8)
+    # b) st_or_delisting
+    stock_bars["003002"] = _stock_series("003002", "*ST风险", days, slope=0.002, base_amount=3e8)
+    stock_bars["003003"] = _stock_series("003003", "退市整理", days, slope=0.002, base_amount=3e8)
+    # c) suspended (zero volume on as_of)
+    susp_bars = _stock_series("003004", "停牌股", days, slope=0.002, base_amount=3e8)
+    susp_bars[-1] = StockDailyBar(
+        "003004", as_of, 10.0, 10.0, 10.0, 10.0, 10.0, 0.0, 0.0,
+        pct_change=0.0, stock_name="停牌股", is_suspended=True,
+    )
+    stock_bars["003004"] = susp_bars
+    # d) sub_new_lt_min_bars (< 60 bars)
+    stock_bars["003005"] = _stock_series("003005", "次新股", days[-40:], slope=0.003, base_amount=4e8)
+    # e) missing_liquidity (amount = 0 in recent 20d)
+    noliq = _stock_series("003006", "缺额股", days, slope=0.002, base_amount=3e8)
+    for k in range(10):
+        b = noliq[-1 - k]
+        noliq[-1 - k] = StockDailyBar(
+            b.stock_code, b.trade_date, b.open, b.high, b.low, b.close, b.pre_close,
+            b.volume, 0.0, pct_change=b.pct_change, stock_name=b.stock_name,
+        )
+    stock_bars["003006"] = noliq
+    # f) original pullback uses amount (even if volume were constant, amount surge/shrink drives original rule)
+    pb_closes = [10.0] * 65 + [10.5, 11.0, 11.5, 11.2, 11.1]
+    pb_amts = [3.0e8] * 65 + [4.8e8, 5.4e8, 6.0e8, 2.1e8, 2.0e8]
+    pb_bars = _custom_stock_bars("601901", "原回踩用额", days, pb_closes, pb_amts)
+    # Deliberately set flat volume on pb_bars to prove original rule still relies on amount
+    stock_bars["601901"] = [
+        StockDailyBar(
+            b.stock_code, b.trade_date, b.open, b.high, b.low, b.close, b.pre_close,
+            100000.0, b.amount, pct_change=b.pct_change, stock_name=b.stock_name,
+        )
+        for b in pb_bars
+    ]
+
+    screens, diag = screen_strong_stocks(stock_bars, days, as_of=as_of, rs_min_percentile=60.0)
+    exc = diag["excluded_counts"]
+    assert exc["missing_bar"] == 1
+    assert exc["st_or_delisting"] == 2
+    assert exc["suspended"] == 1
+    assert exc["sub_new_lt_min_bars"] == 1
+    assert exc["missing_liquidity"] == 1
+    assert exc["low_liquidity_bottom_quantile"] >= 2  # bottom 20% of 11 pre-tradable stocks
+    assert diag["tradable_count"] == 11 - exc["low_liquidity_bottom_quantile"]
+
+    # Stock RS strictly respects monotonic R5/R10 ranking among tradable peers
+    assert screens["002009"].stock_rs is not None and screens["002005"].stock_rs is not None
+    assert screens["002009"].stock_rs > screens["002005"].stock_rs
+    # Original pullback still passes based on amount even with constant volume
+    assert screens["601901"].pullback_passed is True
+    assert screens["601901"].pattern_type in ("surge_pullback", "uptrend_pullback")
+
+

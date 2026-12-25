@@ -41,7 +41,7 @@ def test_unpublished_rows_recovery_and_revision(tmp_path):
     output = tmp_path / "report.html"
     output.write_text("complete")
     metadata = tmp_path / "report.json"
-    meta = dict(schema_version=1, target_date=DAY.isoformat(), report_status="close",
+    meta = dict(schema_version=rotation_runner.REPORT_CACHE_SCHEMA_VERSION, target_date=DAY.isoformat(), report_status="close",
                 finished_at=NOW.isoformat(), selection_tracking=first,
                 report_sha256=hashlib.sha256(output.read_bytes()).hexdigest())
     publication(path, meta, confirm=False)
