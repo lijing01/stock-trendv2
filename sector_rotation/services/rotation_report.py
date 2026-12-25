@@ -1260,6 +1260,409 @@ def _render_volume_price_watch_section(
     )
 
 
+def _fmt_res_pct(value: Any, *, signed: bool = True, digits: int = 2) -> str:
+    if value is None:
+        return "—"
+    try:
+        v = float(value) * 100.0
+    except (TypeError, ValueError):
+        return "—"
+    fmt = f"{v:+.{digits}f}%" if signed else f"{v:.{digits}f}%"
+    return fmt
+
+
+def _fmt_res_ratio(value: Any) -> str:
+    if value is None:
+        return "不可估"
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "不可估"
+
+
+def _fmt_res_ci(ci: Any, *, as_pct: bool = False, digits: int = 2) -> str:
+    if not isinstance(ci, (list, tuple)) or len(ci) < 2 or ci[0] is None or ci[1] is None:
+        return "不可估"
+    try:
+        lo = float(ci[0])
+        hi = float(ci[1])
+    except (TypeError, ValueError):
+        return "不可估"
+    if as_pct:
+        return f"[{lo * 100:+.{digits}f}%, {hi * 100:+.{digits}f}%]"
+    return f"[{lo:+.{digits}f}, {hi:+.{digits}f}]"
+
+
+def _fmt_res_ts(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "—"
+    if len(raw) >= 19 and "T" in raw:
+        return raw[:19].replace("T", " ")
+    return raw
+
+
+def _render_volume_price_resonance_review(
+    review: Mapping[str, Any] | None,
+    *,
+    is_intraday_readonly: bool = False,
+) -> str:
+    if not isinstance(review, Mapping):
+        return (
+            '<details class="hs-details vp-res-review-details" id="vp-res-review-details">'
+            "<summary>独立前向复盘（暂无已确认收盘样本 · 任何结果均不自动替换原榜）</summary>"
+            '<p class="empty-note">当前尚无已确认（published）收盘共振记录，将在盘后确认后按 T+1 开盘入、T+5/T+3 规则独立累积。</p>'
+            "</details>"
+        )
+
+    as_of = str(review.get("as_of") or "—")
+    pub_cnt = int(review.get("published_run_count") or 0)
+    sample_start = str(review.get("sample_start") or "—")
+    sample_end = str(review.get("sample_end") or "—")
+    gates = review.get("gates") or {}
+    verdict_label = str(gates.get("verdict_label") or "样本积累中（继续观察）")
+    exclusions = review.get("exclusion_day_counts") or {}
+    horizons = review.get("horizons") or {}
+
+    mode_tag = (
+        f"盘中只读 · 截至 {as_of} 最近已确认收盘"
+        if is_intraday_readonly
+        else f"截至 {as_of}"
+    )
+    excl_parts = [f"{escape(str(k))}:{int(v)}天" for k, v in exclusions.items() if int(v or 0) > 0]
+    excl_txt = "、".join(excl_parts) if excl_parts else "0 天"
+
+    sample_checks = gates.get("sample_checks") or {}
+    day_chk = sample_checks.get("resonance_traded_signal_days") or {}
+    trd_chk = sample_checks.get("resonance_trade_count") or {}
+    win_chk = sample_checks.get("resonance_win_count") or {}
+    loss_chk = sample_checks.get("resonance_loss_count") or {}
+
+    meta_bar = (
+        '<div class="hs-summary">'
+        f'<span><b>回顾口径</b> {escape(mode_tag)}</span>'
+        f'<span><b>已确认日数</b> {pub_cnt}（{escape(sample_start)} ~ {escape(sample_end)}）</span>'
+        f'<span><b>未计入正式天数</b> {excl_txt}</span>'
+        f'<span><b>门槛进度(T+5·20bp)</b> 成交日 {int(day_chk.get("actual") or 0)}/{int(day_chk.get("required") or 60)}'
+        f' · 笔数 {int(trd_chk.get("actual") or 0)}/{int(trd_chk.get("required") or 200)}'
+        f' · 盈 {int(win_chk.get("actual") or 0)}/{int(win_chk.get("required") or 30)}'
+        f' · 亏 {int(loss_chk.get("actual") or 0)}/{int(loss_chk.get("required") or 30)}</span>'
+        f'<span><b>结论</b> <strong>{escape(verdict_label)}</strong></span>'
+        "</div>"
+    )
+
+    trs: list[str] = []
+    sens_lines: list[str] = []
+    for h_key, h_label in (("T+5", "T+5（主）"), ("T+3", "T+3（辅）")):
+        h_data = horizons.get(h_key)
+        if not isinstance(h_data, Mapping):
+            continue
+        by_cost = h_data.get("by_cost") or {}
+        c20 = by_cost.get("20bps") or {}
+        base_m = c20.get("baseline") or {}
+        res_m = c20.get("resonance") or {}
+        eb = c20.get("equal_budget") or {}
+        boot = c20.get("bootstrap") or {}
+        states_res = (h_data.get("outcome_state_counts") or {}).get("resonance") or {}
+        states_base = (h_data.get("outcome_state_counts") or {}).get("baseline") or {}
+        ret_rate = h_data.get("retention_rate")
+        ret_txt = _fmt_res_pct(ret_rate, signed=False, digits=1) if ret_rate is not None else "—"
+
+        trs.append(
+            "<tr>"
+            f"<td><b>{escape(h_label)}</b></td>"
+            f'<td>{int(h_data.get("mature_signal_days") or 0)} / {int(eb.get("resonance_traded_days") or 0)}</td>'
+            f'<td>{int(base_m.get("sample_count") or 0)} / {int(res_m.get("sample_count") or 0)} ({escape(ret_txt)})</td>'
+            f'<td>{escape(_fmt_res_pct(base_m.get("win_rate"), signed=False, digits=1))} / {escape(_fmt_res_pct(res_m.get("win_rate"), signed=False, digits=1))}</td>'
+            f'<td>{escape(_fmt_res_ratio(base_m.get("payoff_ratio")))} / <b>{escape(_fmt_res_ratio(res_m.get("payoff_ratio")))}</b></td>'
+            f'<td>{escape(_fmt_res_pct(base_m.get("net_expectancy")))} / <b>{escape(_fmt_res_pct(res_m.get("net_expectancy")))}</b></td>'
+            f'<td>{escape(_fmt_res_pct(base_m.get("worst_5pct_mean")))} / {escape(_fmt_res_pct(res_m.get("worst_5pct_mean")))}</td>'
+            f'<td>{escape(_fmt_res_pct(eb.get("baseline_mean_daily_return")))} / {escape(_fmt_res_pct(eb.get("resonance_mean_daily_return")))} ({escape(_fmt_res_pct(eb.get("mean_daily_diff")))})</td>'
+            f'<td>Δ盈亏比 {escape(_fmt_res_ci(boot.get("delta_payoff_ratio_ci95"), as_pct=False))}<br>'
+            f'<small class="sub">Δ组合 {escape(_fmt_res_ci(boot.get("delta_equal_budget_return_ci95"), as_pct=True))}</small></td>'
+            f'<td class="left"><small class="sub">'
+            f'未到期 {int(states_base.get("immature") or 0)}({int(states_res.get("immature") or 0)}) · '
+            f'无法入场 {int(states_base.get("unenterable") or 0)}({int(states_res.get("unenterable") or 0)}) · '
+            f'延期未平 {int(states_base.get("delayed_open") or 0)}({int(states_res.get("delayed_open") or 0)}) · '
+            f'异常 {int(states_base.get("data_anomaly") or 0)}({int(states_res.get("data_anomaly") or 0)})'
+            "</small></td>"
+            "</tr>"
+        )
+
+        # Cost sensitivity summary (0/20/40bp)
+        parts = []
+        for ck in ("0bps", "20bps", "40bps"):
+            cd = by_cost.get(ck) or {}
+            rm = cd.get("resonance") or {}
+            ce = cd.get("equal_budget") or {}
+            parts.append(
+                f"{ck}: 净盈亏比 {_fmt_res_ratio(rm.get('payoff_ratio'))} / "
+                f"每笔期望 {_fmt_res_pct(rm.get('net_expectancy'))} / "
+                f"Δ同预算日收益 {_fmt_res_pct(ce.get('mean_daily_diff'))}"
+            )
+        sens_lines.append(f"<li><b>{escape(h_label)} 成本敏感性</b>：{' ； '.join(escape(p) for p in parts)}</li>")
+
+    table_html = (
+        '<div class="table-wrap"><table class="hs-table vp-res-review-table" id="vp-res-review-table">'
+        "<thead><tr>"
+        "<th>周期</th><th>成熟日/共振成交日</th><th>原榜/共振笔数(保留率)</th>"
+        "<th>胜率(原/共)</th><th>净盈亏比(原/共)</th><th>每笔净期望(原/共)</th>"
+        "<th>最差5%均值(原/共)</th><th>同预算日收益(原/共/差)</th>"
+        "<th>配对分块95%区间</th><th>未结算与异常(原/共)</th>"
+        f'</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
+        if trs
+        else '<p class="empty-note">当前尚无成熟对照周期数据。</p>'
+    )
+    sens_html = f"<ul>{''.join(sens_lines)}</ul>" if sens_lines else ""
+    note = str(
+        review.get("research_note")
+        or "独立前向复盘仅统计已确认（published）收盘记录，任何结果均不自动替换原榜。"
+    )
+
+    return (
+        '<details class="hs-details vp-res-review-details" id="vp-res-review-details">'
+        f"<summary>独立前向复盘（{escape(mode_tag)} · 已确认 {pub_cnt} 天 · {escape(verdict_label)} · 不自动替换原榜）</summary>"
+        f"{meta_bar}"
+        f"{table_html}"
+        f"{sens_html}"
+        f'<p class="research-note">{escape(note)}</p>'
+        "</details>"
+    )
+
+
+def _render_volume_price_resonance_section(
+    resonance: Mapping[str, Any] | None,
+    *,
+    has_stock_charts: bool = False,
+) -> str:
+    """Render independent Volume-Price x Sector-Capital Resonance section right after watchlist."""
+    if not isinstance(resonance, Mapping):
+        return ""
+
+    status = str(resonance.get("status") or "insufficient_data")
+    trade_date = str(resonance.get("trade_date") or "—")
+    status_reason = str(resonance.get("status_reason") or "")
+    formal_eligible = bool(resonance.get("formal_eligible"))
+    counts = resonance.get("counts") or {}
+    batch = resonance.get("batch") or {}
+    selected_items = list(resonance.get("selected_items") or [])
+    all_items = list(resonance.get("items") or [])
+    min_cov_pct = float(resonance.get("min_capital_coverage") or 0.80) * 100.0
+
+    badge_map = {
+        "ready": ("st-launch", f"盘后确认 · {trade_date}"),
+        "no_hit": ("st-normal", f"今日无命中 · {trade_date}"),
+        "empty_baseline": ("st-normal", f"原榜为空 · {trade_date}"),
+        "preview_warn": ("st-climax", f"告警预览 · 不计正式 · {trade_date}"),
+        "preview_only": ("st-climax", f"仅预览 · 不计正式 · {trade_date}"),
+        "insufficient_data": ("st-unknown", f"数据不足 · {trade_date}"),
+        "waiting_close": ("st-diverge", f"盘中等待收盘确认 · {trade_date}"),
+    }
+    badge_cls, badge_txt = badge_map.get(status, ("st-unknown", f"{status} · {trade_date}"))
+    status_badge = f'<span class="badge {badge_cls}" data-vp-res-status="{escape(status)}">{escape(badge_txt)}</span>'
+
+    banners: list[str] = []
+    if status == "waiting_close":
+        banners.append(
+            f'<div class="notice"><b>盘中保护（不对盘中估算生效）</b>'
+            f'{escape(status_reason or "盘中仅保留原榜观察，共振榜等待当日收盘确认；下方仅展示最近已确认收盘回顾。")}</div>'
+        )
+    elif status in ("preview_warn", "preview_only"):
+        banners.append(
+            f'<div class="notice"><b>仅预览（不计入正式前向对照）</b>{escape(status_reason)}</div>'
+        )
+    elif status == "insufficient_data":
+        banners.append(
+            f'<div class="warn-box"><b>共振榜数据不足</b>{escape(status_reason or "缺少当日同批 pit_exact 行业映射或行业资金数据。")}</div>'
+        )
+    elif status in ("no_hit", "empty_baseline"):
+        banners.append(
+            f'<div class="notice"><b>空榜说明</b>{escape(status_reason)}</div>'
+        )
+
+    if str(batch.get("role_batch_status") or "") == "cross_batch_mismatch":
+        banners.append(
+            '<div class="warn-box"><b>角色串批拦截</b>'
+            "检测到行业资金已重算而角色未同批重算，已禁止拼接旧角色（角色显示未知）并降级为仅预览。</div>"
+        )
+
+    orig_cnt = int(counts.get("orig_count") or 0)
+    sel_cnt = int(counts.get("selected_count") or len(selected_items))
+    pos_before = int(counts.get("positive_before_coverage_count") or 0)
+    pos_cov_flt = int(counts.get("positive_filtered_by_coverage_count") or 0)
+    unk_cnt = int(counts.get("unknown_count") or 0)
+    ret_rate = counts.get("retention_rate")
+    ret_txt = f"{float(ret_rate) * 100:.1f}%" if ret_rate is not None else "—"
+    formal_txt = "计入正式对照" if formal_eligible else "不计入正式对照（仅预览/等待）"
+
+    summary_html = (
+        '<div class="hs-summary">'
+        f'<span><b>日期</b> {escape(trade_date)}</span>'
+        f'<span><b>原榜</b> {orig_cnt}</span>'
+        f'<span><b>共振命中</b> <strong>{sel_cnt}</strong></span>'
+        f'<span><b>保留率</b> {escape(ret_txt)}</span>'
+        f'<span><b>仅资金&gt;0</b> {pos_before}</span>'
+        f'<span><b>覆盖率&lt;{min_cov_pct:.0f}%过滤</b> {pos_cov_flt}</span>'
+        f'<span><b>无法判定</b> {unk_cnt}</span>'
+        f'<span><b>入库口径</b> {escape(formal_txt)}</span>'
+        f'<span><b>单位</b> 行业净流入：万元（原始元/1e4）</span>'
+        f'<span><b>数据时点</b> known_at {escape(_fmt_res_ts(batch.get("known_at")))}'
+        f' · 成分 {escape(_fmt_res_ts(batch.get("members_available_at")))}'
+        f' · 资金 {escape(_fmt_res_ts(batch.get("capital_available_at")))}'
+        f' · 角色 {escape(_fmt_res_ts(batch.get("role_available_at")))}</span>'
+        "</div>"
+    )
+
+    if selected_items:
+        rows_html: list[str] = []
+        for idx, item in enumerate(selected_items, 1):
+            new_rank = int(item.get("new_rank") or idx)
+            orig_rank = int(item.get("orig_rank") or idx)
+            code = str(item.get("stock_code") or "")
+            name = str(item.get("stock_name") or code)
+            pat_key = str(item.get("pattern_key") or "")
+            pat_label = str(item.get("pattern_label") or pat_key or "—")
+            pat_cls = (
+                "role-cand"
+                if pat_key == "A+B"
+                else ("role-launch" if pat_key == "A" else "role-basic")
+            )
+            orig_score = item.get("orig_score")
+            score_txt = f"{float(orig_score):.1f}" if orig_score is not None else "—"
+            sector_name = str(item.get("sector_name") or "未知")
+            sector_id = str(item.get("sector_id") or "")
+            sector_cell = (
+                f'{escape(sector_name)} <small class="sub">{escape(sector_id)}</small>'
+                if sector_id
+                else escape(sector_name)
+            )
+            mna_wan = item.get("main_net_amount_wan")
+            if mna_wan is not None:
+                v = float(mna_wan)
+                cls = "up-txt" if v > 0 else ("down-txt" if v < 0 else "flat-txt")
+                mna_html = f'<span class="{cls}">{v:+,.2f}</span>'
+            else:
+                mna_html = "—"
+            cov = item.get("capital_coverage")
+            cov_txt = f"{float(cov) * 100:.1f}%" if cov is not None else "—"
+            role_label = str(item.get("role_label") or "未知")
+            reason_txt = str(item.get("reason") or "—")
+
+            if has_stock_charts:
+                stock_cell = (
+                    f'<button type="button" class="vp-stock-btn" '
+                    f'data-stock-code="{escape(code)}" data-stock-name="{escape(name)}" '
+                    f'title="点击查看 {escape(name)}({escape(code)}) K线图">'
+                    f'<b>{escape(name)}</b><small>{escape(code)}</small></button>'
+                )
+            else:
+                stock_cell = (
+                    f'<div class="cell-stack"><b>{escape(name)}</b>'
+                    f'<small class="sub">{escape(code)}</small></div>'
+                )
+
+            rows_html.append(
+                f'<tr class="vp-res-row" data-new-rank="{new_rank}" data-orig-rank="{orig_rank}" '
+                f'data-stock-code="{escape(code)}" data-sector-id="{escape(sector_id)}">'
+                f"<th>{new_rank}</th>"
+                f"<td>{orig_rank}</td>"
+                f'<td class="left">{stock_cell}</td>'
+                f'<td><span class="role {pat_cls}">{escape(pat_label)}</span></td>'
+                f"<td><b>{escape(score_txt)}</b></td>"
+                f'<td class="left">{sector_cell}</td>'
+                f"<td>{mna_html}</td>"
+                f"<td>{escape(cov_txt)}</td>"
+                f'<td><span class="role role-life">{escape(role_label)}</span></td>'
+                f'<td class="left">{escape(reason_txt)}</td>'
+                "</tr>"
+            )
+
+        table_content = (
+            '<div class="table-wrap"><table class="hs-table vp-res-table" id="vp-res-table">'
+            "<thead><tr>"
+            "<th>新名次</th><th>原名次</th><th>股票</th><th>形态</th><th>原分</th>"
+            "<th>行业</th><th>行业净流入(万元)</th><th>覆盖率</th><th>角色</th><th>入选原因</th>"
+            f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>'
+        )
+    else:
+        empty_msg = {
+            "waiting_close": "盘中不生成共振榜明细，等待当日收盘确认。",
+            "empty_baseline": "当日原量价形态观察榜为空，共振榜同步为空。",
+            "no_hit": f"原榜 {orig_cnt} 只均无满足「行业主力净流入 > 0 且覆盖率 ≥ {min_cov_pct:.0f}%」的标的（允许空榜，不补位）。",
+            "insufficient_data": "当日缺少有效行业映射或同批行业资金数据，无法生成共振榜明细。",
+        }.get(status, "当前无入选共振标的（不补位）。")
+        table_content = f'<div class="table-wrap"><p class="empty-note">{escape(empty_msg)}</p></div>'
+
+    main_details_html = (
+        f'<details class="hs-details vp-res-details" id="vp-res-details" open>'
+        f"<summary>共振榜明细（共 {sel_cnt} 只 · 行业主力净流入 &gt; 0 且覆盖率 ≥ {min_cov_pct:.0f}% · 保留原名次顺序、不补位 · 点击可折叠/展开）</summary>"
+        f"{table_content}"
+        "</details>"
+    )
+
+    audit_details_html = ""
+    if all_items:
+        audit_trs: list[str] = []
+        decision_labels = {"selected": "入选", "rejected": "淘汰", "undeterminable": "无法判定"}
+        for item in all_items:
+            o_rank = int(item.get("orig_rank") or 0)
+            n_rank = item.get("new_rank")
+            n_txt = str(int(n_rank)) if n_rank is not None else "—"
+            code = str(item.get("stock_code") or "")
+            name = str(item.get("stock_name") or code)
+            sector_name = str(item.get("sector_name") or "未知")
+            mna_wan = item.get("main_net_amount_wan")
+            mna_txt = f"{float(mna_wan):+,.2f}" if mna_wan is not None else "—"
+            cov = item.get("capital_coverage")
+            cov_txt = f"{float(cov) * 100:.1f}%" if cov is not None else "—"
+            role_label = str(item.get("role_label") or "未知")
+            dec = str(item.get("decision") or "undeterminable")
+            dec_txt = decision_labels.get(dec, dec)
+            reason = str(item.get("reason") or "—")
+            audit_trs.append(
+                f'<tr class="vp-res-audit-row" data-stock-code="{escape(code)}" data-decision="{escape(dec)}">'
+                f"<td>{o_rank}</td><td>{escape(n_txt)}</td>"
+                f'<td class="left"><b>{escape(name)}</b> <small class="sub">{escape(code)}</small></td>'
+                f'<td class="left">{escape(sector_name)}</td>'
+                f"<td>{escape(mna_txt)}</td><td>{escape(cov_txt)}</td>"
+                f"<td>{escape(role_label)}</td><td><b>{escape(dec_txt)}</b></td>"
+                f'<td class="left">{escape(reason)}</td>'
+                "</tr>"
+            )
+        audit_details_html = (
+            '<details class="hs-details vp-res-audit-details" id="vp-res-audit-details">'
+            f"<summary>原榜全量判定明细（原榜 {len(all_items)} 只：入选 {sel_cnt} / 淘汰 {int(counts.get('rejected_count') or 0)} / 无法判定 {unk_cnt}）</summary>"
+            '<div class="table-wrap"><table class="hs-table vp-res-audit-table" id="vp-res-audit-table">'
+            "<thead><tr>"
+            "<th>原名次</th><th>新名次</th><th>股票</th><th>行业</th>"
+            "<th>行业净流入(万元)</th><th>覆盖率</th><th>角色</th><th>判定</th><th>原因</th>"
+            f'</tr></thead><tbody>{"".join(audit_trs)}</tbody></table></div>'
+            "</details>"
+        )
+
+    review_html = _render_volume_price_resonance_review(
+        resonance.get("review"),
+        is_intraday_readonly=(status == "waiting_close"),
+    )
+    research_note = str(
+        resonance.get("research_note")
+        or "研究观察指标：仅对原榜 baseline_v1 子集过滤，不修改原榜，任何结果均不自动替换原榜。"
+    )
+
+    return (
+        '<section class="hotspots-block" id="volume-price-resonance">'
+        '<div class="hs-head"><h2>量价 × 板块资金共振榜（研究观察）</h2>'
+        f"{status_badge}</div>"
+        f'{"".join(banners)}'
+        f"{summary_html}"
+        f"{main_details_html}"
+        f"{audit_details_html}"
+        f"{review_html}"
+        f'<p class="research-note">{escape(research_note)}</p>'
+        "</section>"
+    )
+
+
 def _render_selection_section(
     selection: Mapping[str, Any],
     *,
@@ -1769,6 +2172,15 @@ def render_report(
         vp_watch_payload,
         has_stock_charts=isinstance(effective_charts, Mapping),
     )
+    vp_resonance_payload = (
+        selection.get("volume_price_resonance")
+        if isinstance(selection, Mapping)
+        else None
+    )
+    volume_price_resonance_section = _render_volume_price_resonance_section(
+        vp_resonance_payload,
+        has_stock_charts=isinstance(effective_charts, Mapping),
+    )
 
     hotspot_footer = ""
     if hotspots:
@@ -1846,6 +2258,7 @@ footer{{color:var(--muted);margin-top:16px;font-size:12px}} @media(max-width:900
 {sector_capital_section}
 {selection_section}
 {volume_price_watch_section}
+{volume_price_resonance_section}
 {standalone_chart_drawer}
 <footer>报告状态：{status_label} · 生成时间：{format_time(generated_at)}{" · " + collection_note if collection_note else ""} · {escape(source_note)}{hotspot_footer}</footer>
 </main><script>

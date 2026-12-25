@@ -136,6 +136,8 @@ class Config:
     vp_watch_experiment_mode: str = os.getenv('VP_WATCH_EXPERIMENT_MODE', 'filter_b_rr_1x')
     vp_watch_experiment_min_rr: float = float(os.getenv('VP_WATCH_EXPERIMENT_MIN_RR', '1.0'))
     vp_watch_snapshot_dir: str = os.getenv('VP_WATCH_SNAPSHOT_DIR', '')
+    # Volume-price x sector-capital resonance shadow tracking toggle (disable to roll back cleanly)
+    vp_resonance_enabled: bool = _env_bool('VP_RESONANCE_ENABLED', True)
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)

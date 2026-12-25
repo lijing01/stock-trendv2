@@ -26,7 +26,7 @@ from .data_validation import (
 )
 
 
-REPORT_CACHE_SCHEMA_VERSION = 3
+REPORT_CACHE_SCHEMA_VERSION = 4
 CACHE_TTL = timedelta(minutes=5)
 OPEN_TIME = time(9, 30)
 CLOSE_TIME = time(15)
@@ -919,6 +919,7 @@ def _build_sector_capital_report(
     selection: Mapping[str, Any] | None = None,
     snapshot_capture: Mapping[str, Any] | None = None,
     source: str = "tdx",
+    resonance_context_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Build M4-3 report payload + compact metadata summary for close (DB) or intraday (shared snapshot)."""
     if db_path is None or not db_path.is_file():
@@ -1032,6 +1033,8 @@ def _build_sector_capital_report(
     try:
         hy_rows = repo.sector_capital_on_date(source, "industry", target_date, as_of=finished_at)
         gn_rows = repo.sector_capital_on_date(source, "concept", target_date, as_of=finished_at)
+        if resonance_context_out is not None and hy_rows:
+            resonance_context_out["hy_capital_rows"] = list(hy_rows)
         if not hy_rows and not gn_rows:
             return None, None
         judged, _ = evaluate_close_sector_capital_judgment(
@@ -1045,6 +1048,14 @@ def _build_sector_capital_report(
         )
         if judged is None:
             return None, None
+        if resonance_context_out is not None:
+            role_avail = datetime(
+                target_date.year, target_date.month, target_date.day, 16, 0, tzinfo=SHANGHAI
+            )
+            resonance_context_out["hy_role_rows"] = [
+                j.to_daily_db_row(computed_at=judged.captured_at, available_at=role_avail)
+                for j in (judged.by_type.get("industry") or ())
+            ]
         res_scores = extract_resonance_scores(
             selection=selection,
             snapshot_capture=snapshot_capture,
@@ -1084,8 +1095,12 @@ def _build_volume_price_watch(
     close_selection_path: Path,
     intraday_snapshot: Any | None = None,
     source: str = "tdx",
+    preloaded_industry_members: Mapping[str, Any] | None = None,
+    preloaded_industry_names: Mapping[str, str] | None = None,
+    members_digest_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build Top 20 volume-price watchlist strictly read-only from same-batch DB & shared intraday snapshot."""
+    from .volume_price_resonance import compute_members_digest
     from .volume_price_watch import (
         make_unavailable_watch_payload,
         resolve_volume_price_watch,
@@ -1129,7 +1144,15 @@ def _build_volume_price_watch(
 
         industry_members: dict[str, list[str]] | None = None
         industry_names: dict[str, str] | None = None
-        if members_day is not None:
+        if report_status == "close" and preloaded_industry_members is not None:
+            industry_members = {str(k): list(v) for k, v in preloaded_industry_members.items()}
+            if preloaded_industry_names is not None:
+                industry_names = dict(preloaded_industry_names)
+            elif members_day is not None:
+                industry_names = repo.sector_catalog_map(
+                    source, "industry", as_of_date=members_day
+                ) or repo.sector_catalog_map(source, "industry")
+        elif members_day is not None:
             i_df, i_pit = repo.sector_members_on_date(
                 source,
                 "industry",
@@ -1142,6 +1165,9 @@ def _build_volume_price_watch(
                 industry_names = repo.sector_catalog_map(
                     source, "industry", as_of_date=members_day
                 ) or repo.sector_catalog_map(source, "industry")
+
+        if members_digest_out is not None and industry_members is not None:
+            members_digest_out["vp_watch_members_digest"] = compute_members_digest(industry_members)
 
         intraday_quotes = (
             getattr(intraday_snapshot, "stock_quotes", None)
@@ -1179,6 +1205,190 @@ def _build_volume_price_watch(
         )
     finally:
         repo.close()
+
+
+def _load_frozen_pit_industry_snapshot(
+    db_path: Path | None,
+    *,
+    source: str,
+    target_date: date,
+    known_at: datetime,
+) -> dict[str, Any] | None:
+    if db_path is None or not db_path.is_file():
+        return None
+    from ..storage.repository import SectorRepository
+
+    repo = SectorRepository(db_path, read_only=True)
+    try:
+        return repo.pit_exact_industry_members_snapshot(source, target_date, known_at=known_at)
+    except Exception:
+        return None
+    finally:
+        repo.close()
+
+
+def _build_volume_price_resonance_and_stage(
+    *,
+    db_path: Path | None,
+    calendar: list[date],
+    target_date: date,
+    report_status: str,
+    finished_at: datetime,
+    config: Config,
+    validation_status: str,
+    watch_payload: Mapping[str, Any] | None,
+    frozen_industry_snapshot: Mapping[str, Any] | None,
+    resonance_context: Mapping[str, Any],
+    vp_watch_members_digest: str | None,
+    m4_members_digest: str | None,
+    runner_batch_path: Path,
+    close_selection_path: Path,
+    output: Path,
+    metadata_path: Path,
+    selection_path: Path,
+    source: str = "tdx",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build Volume-Price x Sector-Capital Resonance payload & stage formal close run (isolated)."""
+    from ..storage.repository import SectorRepository
+    from .volume_price_resonance import (
+        VP_RESONANCE_ROLE_MODEL_VERSION,
+        VP_RESONANCE_RULE_VERSION,
+        build_volume_price_resonance,
+    )
+    from .volume_price_resonance_tracking import (
+        build_confirmed_resonance_review,
+        record_resonance_exclusion,
+        stage_resonance_run,
+    )
+
+    if report_status != "close":
+        confirmed_review: dict[str, Any] | None = None
+        if db_path is not None and db_path.is_file():
+            try:
+                confirmed_review = build_confirmed_resonance_review(
+                    db_path,
+                    source=source,
+                    rule_version=VP_RESONANCE_RULE_VERSION,
+                    as_of=target_date,
+                    calendar=calendar,
+                    update_pending=False,
+                )
+            except Exception:
+                confirmed_review = None
+        if confirmed_review is None or confirmed_review.get("status") == "unavailable":
+            close_sel_meta = _read_metadata(close_selection_path)
+            if isinstance(close_sel_meta, dict):
+                raw_res = close_sel_meta.get("volume_price_resonance")
+                if isinstance(raw_res, dict) and isinstance(raw_res.get("review"), dict):
+                    confirmed_review = raw_res["review"]
+        payload = build_volume_price_resonance(
+            watch_payload=watch_payload,
+            source=source,
+            trade_date=target_date,
+            report_status=report_status,
+            known_at=finished_at,
+            validation_status=validation_status,
+            runner_batch_path=str(runner_batch_path),
+            min_capital_coverage=float(getattr(config, "sector_capital_min_coverage", 0.80)),
+            prior_confirmed_review=confirmed_review,
+        )
+        return payload, {"status": "read_only", "reason": "盘中仅展示最近已确认收盘回顾"}
+
+    # Close mode: read prior confirmed review BEFORE staging today's run (never includes unconfirmed runs)
+    prior_review: dict[str, Any] | None = None
+    if db_path is not None and db_path.is_file():
+        try:
+            prior_review = build_confirmed_resonance_review(
+                db_path,
+                source=source,
+                rule_version=VP_RESONANCE_RULE_VERSION,
+                as_of=target_date,
+                known_at=finished_at,
+                calendar=calendar,
+                update_pending=True,
+            )
+        except Exception as exc:
+            prior_review = {
+                "schema_version": 1,
+                "rule_version": VP_RESONANCE_RULE_VERSION,
+                "source": source,
+                "as_of": target_date.isoformat(),
+                "status": "unavailable",
+                "reason": f"review_error:{type(exc).__name__}",
+                "published_run_count": 0,
+                "exclusion_day_counts": {},
+                "horizons": {},
+            }
+
+    hy_capital_rows = resonance_context.get("hy_capital_rows")
+    hy_role_rows = resonance_context.get("hy_role_rows")
+    if (hy_capital_rows is None or hy_role_rows is None) and db_path is not None and db_path.is_file():
+        repo = SectorRepository(db_path, read_only=True)
+        try:
+            if hy_capital_rows is None:
+                hy_capital_rows = repo.sector_capital_on_date(
+                    source, "industry", target_date, as_of=finished_at
+                )
+            if hy_role_rows is None:
+                hy_role_rows = repo.sector_capital_roles_on_date(
+                    source,
+                    "industry",
+                    target_date,
+                    model_version=VP_RESONANCE_ROLE_MODEL_VERSION,
+                    as_of=finished_at,
+                )
+        finally:
+            repo.close()
+
+    payload = build_volume_price_resonance(
+        watch_payload=watch_payload,
+        source=source,
+        trade_date=target_date,
+        report_status="close",
+        known_at=finished_at,
+        validation_status=validation_status,
+        industry_members_snapshot=frozen_industry_snapshot,
+        capital_rows=hy_capital_rows,
+        role_rows=hy_role_rows,
+        vp_watch_members_digest=vp_watch_members_digest,
+        m4_members_digest=m4_members_digest,
+        runner_batch_path=str(runner_batch_path),
+        min_capital_coverage=float(getattr(config, "sector_capital_min_coverage", 0.80)),
+        review=prior_review,
+    )
+
+    tracking_info: dict[str, Any] = {
+        "status": "preview_only",
+        "reason": payload.get("status_reason"),
+        "source": source,
+        "trade_date": target_date.isoformat(),
+        "rule_version": payload.get("rule_version"),
+        "content_digest": payload.get("content_digest"),
+        "watch_fingerprint": payload.get("watch_fingerprint"),
+    }
+    if db_path is not None and db_path.is_file():
+        try:
+            if payload.get("formal_eligible"):
+                tracking_info = stage_resonance_run(
+                    db_path,
+                    payload,
+                    output=output,
+                    metadata_path=metadata_path,
+                    selection_path=selection_path,
+                    now=finished_at,
+                )
+            else:
+                record_resonance_exclusion(db_path, payload, now=finished_at)
+        except Exception as exc:
+            tracking_info = {
+                "status": "error",
+                "reason": f"共振榜暂存失败：{exc}",
+                "source": source,
+                "trade_date": target_date.isoformat(),
+                "rule_version": payload.get("rule_version"),
+                "content_digest": payload.get("content_digest"),
+            }
+    return payload, tracking_info
 
 
 def _build_stock_charts(
@@ -1445,6 +1655,20 @@ def run(
             publication(db_path or Path(cfg.db_path), previous, confirm=True)
         except Exception as exc:
             print(f"上次快照确认失败：{exc}", file=sys.stderr)
+    if getattr(cfg, "vp_resonance_enabled", True):
+        try:
+            from .volume_price_resonance_tracking import reconcile_resonance_on_startup
+
+            reconcile_resonance_on_startup(
+                db_path or Path(cfg.db_path),
+                output=output,
+                metadata_path=metadata_path,
+                previous_metadata=previous,
+                isolate_unprovable=False,
+                now=now,
+            )
+        except Exception as exc:
+            print(f"上次共振榜快照核验失败：{exc}", file=sys.stderr)
 
     if decision.action == "reuse" and decision.report_status == "close" and auto_sync_close:
         cached_meta = _read_metadata(metadata_path) or {}
@@ -1640,6 +1864,8 @@ def run(
                     "breadth_rows_written": sync_res.get("breadth_rows_written"),
                     "raw_dir": str(resolved_members_dir),
                 }
+                if isinstance(sync_res.get("sector_capital"), dict):
+                    members_sync_info["sector_capital"] = sync_res["sector_capital"]
 
         if use_duckdb:
             assert effective_db_path is not None
@@ -1936,6 +2162,26 @@ def run(
                 and benchmark_sync_info.get("index_rows_written") is not None
             ),
         )
+        vp_resonance_enabled = bool(getattr(cfg, "vp_resonance_enabled", True))
+        frozen_industry_snapshot: dict[str, Any] | None = None
+        if vp_resonance_enabled and decision.report_status == "close":
+            frozen_industry_snapshot = _load_frozen_pit_industry_snapshot(
+                effective_db_path,
+                source="tdx",
+                target_date=decision.target_date,
+                known_at=finished_at,
+            )
+        resonance_context_box: dict[str, Any] = {}
+        if isinstance(members_sync_info, dict):
+            sc_info = members_sync_info.get("sector_capital")
+            if not isinstance(sc_info, dict):
+                mc_info = members_sync_info.get("market_capital_sync")
+                if isinstance(mc_info, dict):
+                    sc_info = mc_info.get("sector_capital")
+            if isinstance(sc_info, dict) and sc_info.get("industry_members_digest"):
+                resonance_context_box["m4_members_digest"] = str(sc_info["industry_members_digest"])
+        vp_watch_members_digest_box: dict[str, Any] = {}
+
         sector_capital, sector_capital_summary = _build_sector_capital_report(
             db_path=effective_db_path,
             calendar=calendar_values,
@@ -1948,10 +2194,25 @@ def run(
             close_quote_records=close_quote_records_box or None,
             selection=selection,
             snapshot_capture=capture,
+            resonance_context_out=resonance_context_box if vp_resonance_enabled else None,
         )
         volume_price_watch: dict[str, Any] | None = None
         if selection is not None:
             try:
+                preloaded_hy_members = (
+                    frozen_industry_snapshot.get("members_by_sector")
+                    if (
+                        isinstance(frozen_industry_snapshot, dict)
+                        and frozen_industry_snapshot.get("is_single_group")
+                        and frozen_industry_snapshot.get("status") == "ok"
+                    )
+                    else None
+                )
+                preloaded_hy_names = (
+                    frozen_industry_snapshot.get("sector_names")
+                    if preloaded_hy_members is not None
+                    else None
+                )
                 volume_price_watch = _build_volume_price_watch(
                     db_path=effective_db_path,
                     calendar=calendar_values,
@@ -1961,6 +2222,9 @@ def run(
                     config=cfg,
                     close_selection_path=resolved_close_selection,
                     intraday_snapshot=intraday_snap_for_regime,
+                    preloaded_industry_members=preloaded_hy_members,
+                    preloaded_industry_names=preloaded_hy_names,
+                    members_digest_out=vp_watch_members_digest_box if vp_resonance_enabled else None,
                 )
             except Exception as exc:
                 from .volume_price_watch import make_unavailable_watch_payload
@@ -2029,6 +2293,35 @@ def run(
             json.dumps(data_validation, ensure_ascii=False, indent=2).encode("utf-8"),
         )
         if data_validation["status"] == "block":
+            if (
+                vp_resonance_enabled
+                and decision.report_status == "close"
+                and effective_db_path is not None
+                and effective_db_path.is_file()
+            ):
+                try:
+                    from .volume_price_resonance import VP_RESONANCE_RULE_VERSION
+                    from .volume_price_resonance_tracking import record_resonance_exclusion
+
+                    record_resonance_exclusion(
+                        effective_db_path,
+                        {
+                            "source": "tdx",
+                            "trade_date": decision.target_date.isoformat(),
+                            "rule_version": VP_RESONANCE_RULE_VERSION,
+                            "report_status": "close",
+                            "formal_eligible": False,
+                            "exclusion_category": "validation_block",
+                            "formal_exclusion_reasons": ["validation_block"],
+                            "batch": {
+                                "known_at": finished_at.isoformat(),
+                                "runner_batch_path": str(probe_dir),
+                            },
+                        },
+                        now=finished_at,
+                    )
+                except Exception:
+                    pass
             raise ValueError(
                 "数据体检阻断发布：" + "；".join(data_validation["errors"])
             )
@@ -2043,6 +2336,66 @@ def run(
                     "regime_label": market_regime.get("regime_label"),
                     "advice": market_regime.get("advice"),
                 }
+
+        volume_price_resonance: dict[str, Any] | None = None
+        vp_resonance_tracking: dict[str, Any] = {}
+        if vp_resonance_enabled and selection is not None:
+            try:
+                volume_price_resonance, vp_resonance_tracking = _build_volume_price_resonance_and_stage(
+                    db_path=effective_db_path,
+                    calendar=calendar_values,
+                    target_date=decision.target_date,
+                    report_status=decision.report_status,
+                    finished_at=finished_at,
+                    config=cfg,
+                    validation_status=str(data_validation["status"]),
+                    watch_payload=volume_price_watch,
+                    frozen_industry_snapshot=frozen_industry_snapshot,
+                    resonance_context=resonance_context_box,
+                    vp_watch_members_digest=vp_watch_members_digest_box.get("vp_watch_members_digest"),
+                    m4_members_digest=resonance_context_box.get("m4_members_digest"),
+                    runner_batch_path=probe_dir,
+                    close_selection_path=resolved_close_selection,
+                    output=output,
+                    metadata_path=metadata_path,
+                    selection_path=resolved_selection_output,
+                )
+            except Exception as exc:
+                from .volume_price_resonance import (
+                    VP_RESONANCE_RULE_VERSION,
+                    VP_RESONANCE_SCHEMA_VERSION,
+                )
+
+                volume_price_resonance = {
+                    "schema_version": VP_RESONANCE_SCHEMA_VERSION,
+                    "rule_version": VP_RESONANCE_RULE_VERSION,
+                    "source": "tdx",
+                    "trade_date": decision.target_date.isoformat(),
+                    "report_status": decision.report_status,
+                    "status": "insufficient_data",
+                    "status_reason": f"共振榜计算异常（已降级隔离，不影响原报告）：{exc}",
+                    "formal_eligible": False,
+                    "formal_exclusion_reasons": [f"runtime_error:{type(exc).__name__}"],
+                    "exclusion_category": "other",
+                    "counts": {
+                        "orig_count": 0,
+                        "selected_count": 0,
+                        "rejected_count": 0,
+                        "zero_inflow_count": 0,
+                        "negative_inflow_count": 0,
+                        "unknown_count": 0,
+                        "low_coverage_count": 0,
+                        "positive_before_coverage_count": 0,
+                        "positive_filtered_by_coverage_count": 0,
+                        "retention_rate": None,
+                        "is_empty_baseline": False,
+                    },
+                    "items": [],
+                    "selected_items": [],
+                    "review": None,
+                }
+                vp_resonance_tracking = {"status": "error", "reason": str(exc)}
+            selection["volume_price_resonance"] = volume_price_resonance
 
         tracking = {}
         review = {}
@@ -2152,6 +2505,19 @@ def run(
             if volume_price_watch.get("intraday_snapshot_path"):
                 vp_meta["intraday_snapshot_path"] = str(volume_price_watch["intraday_snapshot_path"])
             metadata["volume_price_watch_summary"] = vp_meta
+        if volume_price_resonance is not None:
+            vpr_counts = volume_price_resonance.get("counts") or {}
+            metadata["vp_resonance_summary"] = {
+                "rule_version": volume_price_resonance.get("rule_version"),
+                "status": volume_price_resonance.get("status"),
+                "formal_eligible": bool(volume_price_resonance.get("formal_eligible")),
+                "orig_count": int(vpr_counts.get("orig_count") or 0),
+                "selected_count": int(vpr_counts.get("selected_count") or 0),
+                "rejected_count": int(vpr_counts.get("rejected_count") or 0),
+                "unknown_count": int(vpr_counts.get("unknown_count") or 0),
+                "content_digest": volume_price_resonance.get("content_digest"),
+                "watch_fingerprint": volume_price_resonance.get("watch_fingerprint"),
+            }
         if stock_charts is not None and isinstance(stock_charts.get("summary"), dict):
             metadata["stock_charts_summary"] = stock_charts["summary"]
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
@@ -2186,6 +2552,28 @@ def run(
             if decision.report_status == "close":
                 metadata["close_selection_path"] = str(resolved_close_selection)
                 publish_files.append((resolved_close_selection, selection_bytes))
+        if vp_resonance_tracking:
+            metadata["vp_resonance_tracking"] = vp_resonance_tracking
+            if (
+                decision.report_status == "close"
+                and vp_resonance_tracking.get("status") == "staged"
+                and vp_resonance_tracking.get("run_id")
+                and metadata.get("selection_sha256")
+                and effective_db_path is not None
+            ):
+                try:
+                    from .volume_price_resonance_tracking import bind_resonance_publication
+
+                    bind_resonance_publication(
+                        effective_db_path,
+                        vp_resonance_tracking,
+                        report_sha256=metadata["report_sha256"],
+                        selection_sha256=metadata["selection_sha256"],
+                        now=finished_at,
+                    )
+                except Exception as exc:
+                    vp_resonance_tracking.update(status="error", reason=f"共振榜关联失败：{exc}")
+                    vp_resonance_tracking.pop("run_id", None)
         if market_regime is not None:
             regime_bytes = json.dumps(market_regime, ensure_ascii=False, indent=2).encode("utf-8")
             metadata["regime_path"] = str(resolved_regime_output)
@@ -2215,6 +2603,28 @@ def run(
                 tracking["status"] = "published"
             except Exception as exc:
                 tracking["reason"] = f"快照待确认：{exc}"
+        if (
+            decision.report_status == "close"
+            and vp_resonance_tracking.get("status") == "staged"
+            and vp_resonance_tracking.get("run_id")
+            and effective_db_path is not None
+        ):
+            try:
+                from .volume_price_resonance_tracking import confirm_resonance_publication
+
+                confirmed = confirm_resonance_publication(
+                    effective_db_path,
+                    metadata,
+                    output=output,
+                    selection_path=resolved_selection_output,
+                    now=finished_at,
+                )
+                if confirmed:
+                    vp_resonance_tracking["status"] = "published"
+                else:
+                    vp_resonance_tracking["reason"] = "共振榜确认未匹配，保持 staged 隔离"
+            except Exception as exc:
+                vp_resonance_tracking["reason"] = f"共振榜待确认：{exc}"
 
         cleaned_dirs: list[str] = []
         try:
@@ -2249,6 +2659,8 @@ def run(
         if tracking:
             result["selection_tracking"] = tracking
             result["review_path"] = str(review_path)
+        if vp_resonance_tracking:
+            result["vp_resonance_tracking"] = vp_resonance_tracking
         if cleaned_dirs:
             result["cleaned_raw_dirs"] = cleaned_dirs
         if sector_sync_info is not None:

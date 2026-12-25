@@ -1607,7 +1607,17 @@ def sync_sector_capital_close_snapshot(
         treat_bse_zero_capital_as_missing=cfg.sector_capital_bse_isolate_zero,
         source=source,
     )
+    from .volume_price_resonance import compute_members_digest
+
+    hy_digest = compute_members_digest(eff_members.get("industry"))
     if not persist:
-        return batch, {"written": False, "reason": "read_only_preview", "rows_written": 0}
+        return batch, {
+            "written": False,
+            "reason": "read_only_preview",
+            "rows_written": 0,
+            "industry_members_digest": hy_digest,
+        }
     persist_res = persist_sector_capital_close(repo, batch, config=cfg, force=force)
+    if isinstance(persist_res, dict) and hy_digest is not None:
+        persist_res = dict(persist_res, industry_members_digest=hy_digest)
     return batch, persist_res

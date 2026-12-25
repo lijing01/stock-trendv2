@@ -739,7 +739,7 @@ def test_runner_close_intraday_consistency_cache_refresh_failure_resilience_and_
     assert res_close["action"] == "generated"
     meta_after = json.loads(metadata.read_text(encoding="utf-8"))
     assert meta_after["schema_version"] == rotation_runner.REPORT_CACHE_SCHEMA_VERSION
-    assert meta_after["schema_version"] == 3
+    assert meta_after["schema_version"] == 4
 
     # Check selection.json has volume_price_watch + side-by-side experiment, default active_version is baseline_v1,
     # and HTML ranks (main + collapsible experimental table) match JSON 100%

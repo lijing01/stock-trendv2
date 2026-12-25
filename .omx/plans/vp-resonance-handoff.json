@@ -1,0 +1,1 @@
+{"planning_state":"complete","planning_artifacts":[".omx/plans/prd-vp-resonance.md",".omx/plans/test-spec-vp-resonance.md"],"ralplan_architect_review":{"order":1,"verdict":"APPROVE","summary":"快照同批证据与发布恢复已明确"},"ralplan_critic_review":{"order":2,"verdict":"APPROVE","summary":"配对日期全集、独立跟踪与验证门槛通过"},"ralplan_consensus_gate":{"complete":true}}

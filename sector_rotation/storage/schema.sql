@@ -107,3 +107,121 @@ SELECT * EXCLUDE (version_rank) FROM (
     ) AS version_rank
     FROM selection_outcome
 ) WHERE version_rank = 1;
+
+CREATE TABLE IF NOT EXISTS vp_resonance_run (
+    source VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    rule_version VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    status VARCHAR NOT NULL,
+    watch_fingerprint VARCHAR NOT NULL,
+    content_digest VARCHAR NOT NULL,
+    members_digest VARCHAR,
+    capital_digest VARCHAR,
+    role_digest VARCHAR,
+    known_at TIMESTAMPTZ NOT NULL,
+    members_available_at TIMESTAMPTZ,
+    capital_available_at TIMESTAMPTZ,
+    role_available_at TIMESTAMPTZ,
+    runner_batch_path VARCHAR,
+    orig_count INTEGER NOT NULL,
+    selected_count INTEGER NOT NULL,
+    rejected_count INTEGER NOT NULL,
+    unknown_count INTEGER NOT NULL,
+    is_empty_baseline BOOLEAN NOT NULL DEFAULT FALSE,
+    report_sha256 VARCHAR,
+    selection_sha256 VARCHAR,
+    status_reason VARCHAR,
+    payload_summary JSON,
+    created_at TIMESTAMPTZ NOT NULL,
+    published_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(source, trade_date, rule_version, run_id)
+);
+CREATE INDEX IF NOT EXISTS vp_resonance_run_day_status_idx
+    ON vp_resonance_run(source, rule_version, trade_date, status);
+
+CREATE TABLE IF NOT EXISTS vp_resonance_item (
+    source VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    rule_version VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    stock_code VARCHAR NOT NULL,
+    stock_name VARCHAR,
+    orig_rank INTEGER NOT NULL,
+    new_rank INTEGER,
+    selected BOOLEAN NOT NULL,
+    decision VARCHAR NOT NULL,
+    reason_code VARCHAR NOT NULL,
+    reason VARCHAR,
+    pattern_key VARCHAR,
+    pattern_label VARCHAR,
+    orig_score DOUBLE,
+    sector_id VARCHAR,
+    sector_name VARCHAR,
+    main_net_amount_yuan DOUBLE,
+    main_net_amount_wan DOUBLE,
+    capital_coverage DOUBLE,
+    role VARCHAR,
+    role_label VARCHAR,
+    raw_item JSON,
+    raw_capital JSON,
+    raw_role JSON,
+    PRIMARY KEY(source, trade_date, rule_version, run_id, stock_code)
+);
+CREATE INDEX IF NOT EXISTS vp_resonance_item_run_idx
+    ON vp_resonance_item(source, trade_date, rule_version, run_id);
+
+CREATE TABLE IF NOT EXISTS vp_resonance_outcome (
+    source VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    rule_version VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    stock_code VARCHAR NOT NULL,
+    hold_days INTEGER NOT NULL,
+    sim_version VARCHAR NOT NULL,
+    selected BOOLEAN NOT NULL,
+    orig_rank INTEGER NOT NULL,
+    new_rank INTEGER,
+    is_final BOOLEAN NOT NULL,
+    outcome_state VARCHAR NOT NULL,
+    entry_date DATE,
+    entry_status VARCHAR NOT NULL,
+    entry_price_eff DOUBLE,
+    entry_price_raw DOUBLE,
+    exit_date DATE,
+    exit_price_eff DOUBLE,
+    exit_price_raw DOUBLE,
+    exit_reason VARCHAR,
+    hold_days_actual INTEGER,
+    delayed_exit_days INTEGER NOT NULL DEFAULT 0,
+    is_open_at_end BOOLEAN NOT NULL DEFAULT FALSE,
+    unrealized_return DOUBLE,
+    data_missing_flag BOOLEAN NOT NULL DEFAULT FALSE,
+    continuity_ok BOOLEAN NOT NULL DEFAULT TRUE,
+    gross_return DOUBLE,
+    net_return_0bps DOUBLE,
+    net_return_20bps DOUBLE,
+    net_return_40bps DOUBLE,
+    mfe DOUBLE,
+    mae DOUBLE,
+    as_of_date DATE NOT NULL,
+    computed_at TIMESTAMPTZ NOT NULL,
+    frozen_at TIMESTAMPTZ,
+    details JSON,
+    PRIMARY KEY(source, trade_date, rule_version, run_id, stock_code, hold_days, sim_version)
+);
+CREATE INDEX IF NOT EXISTS vp_resonance_outcome_day_idx
+    ON vp_resonance_outcome(source, rule_version, hold_days, sim_version, trade_date);
+
+CREATE TABLE IF NOT EXISTS vp_resonance_exclusion_log (
+    source VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    rule_version VARCHAR NOT NULL,
+    exclusion_category VARCHAR NOT NULL,
+    reasons JSON NOT NULL,
+    known_at TIMESTAMPTZ NOT NULL,
+    runner_batch_path VARCHAR,
+    updated_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(source, trade_date, rule_version)
+);

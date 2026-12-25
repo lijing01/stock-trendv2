@@ -1900,3 +1900,144 @@ class SectorRepository:
         ).fetchall()
         return [self._decode_sector_capital_role_daily_row(r) for r in rows]
 
+    def pit_exact_industry_members_snapshot(
+        self,
+        source,
+        trade_date,
+        *,
+        known_at,
+    ):
+        """Dedicated loader freezing a single complete pit_exact industry members group at known_at.
+
+        Enforces:
+        - source == source, sector_type == 'industry', trade_date == trade_date
+        - pit_status == 'pit_exact'
+        - available_at IS NOT NULL AND available_at <= known_at
+        - observed_at IS NOT NULL AND observed_at <= known_at
+        - Strictly ONE distinct observed_at group at cutoff; multiple groups degrade to preview-only
+          without stitching stocks across groups.
+        """
+        from ..services.volume_price_resonance import compute_members_digest
+
+        cutoff = self._ensure_aware(known_at, 'known_at')
+        if cutoff is None:
+            raise ValueError('known_at must be an aware datetime')
+
+        cols = self._table_columns('sector_members')
+        required_cols = {'source', 'sector_type', 'sector_id', 'stock_code', 'trade_date',
+                         'observed_at', 'available_at', 'pit_status'}
+        if not required_cols <= cols:
+            return {
+                'source': source,
+                'sector_type': 'industry',
+                'trade_date': trade_date.isoformat(),
+                'known_at': cutoff.isoformat(),
+                'status': 'missing',
+                'is_single_group': False,
+                'observed_at': None,
+                'observed_at_groups': [],
+                'available_at': None,
+                'members_by_sector': {},
+                'sector_names': {},
+                'members_digest': None,
+                'row_count': 0,
+                'sector_count': 0,
+            }
+
+        raw_rows = self.db.execute(
+            '''SELECT sector_id, stock_code, observed_at, available_at
+               FROM sector_members
+               WHERE source=? AND sector_type='industry' AND trade_date=?
+                 AND pit_status='pit_exact'
+                 AND observed_at IS NOT NULL AND observed_at<=?
+                 AND available_at IS NOT NULL AND available_at<=?
+               ORDER BY observed_at ASC, sector_id ASC, stock_code ASC''',
+            [source, trade_date, cutoff, cutoff],
+        ).fetchall()
+
+        if not raw_rows:
+            return {
+                'source': source,
+                'sector_type': 'industry',
+                'trade_date': trade_date.isoformat(),
+                'known_at': cutoff.isoformat(),
+                'status': 'missing',
+                'is_single_group': False,
+                'observed_at': None,
+                'observed_at_groups': [],
+                'available_at': None,
+                'members_by_sector': {},
+                'sector_names': {},
+                'members_digest': None,
+                'row_count': 0,
+                'sector_count': 0,
+            }
+
+        groups: dict[str, list[tuple[str, str, datetime]]] = {}
+        group_dts: dict[str, datetime] = {}
+        for sid, code, obs_at, avail_at in raw_rows:
+            obs_norm = self._ensure_aware(obs_at, 'observed_at')
+            avail_norm = self._ensure_aware(avail_at, 'available_at')
+            obs_key = obs_norm.isoformat()
+            group_dts[obs_key] = obs_norm
+            groups.setdefault(obs_key, []).append((str(sid).strip(), str(code).strip(), avail_norm))
+
+        sorted_group_keys = sorted(groups.keys())
+        if len(sorted_group_keys) > 1:
+            return {
+                'source': source,
+                'sector_type': 'industry',
+                'trade_date': trade_date.isoformat(),
+                'known_at': cutoff.isoformat(),
+                'status': 'multiple_observed_at_groups',
+                'is_single_group': False,
+                'observed_at': None,
+                'observed_at_groups': sorted_group_keys,
+                'available_at': max(
+                    item[2] for rows_in_g in groups.values() for item in rows_in_g
+                ).isoformat(),
+                'members_by_sector': {},
+                'sector_names': {},
+                'members_digest': None,
+                'row_count': len(raw_rows),
+                'sector_count': 0,
+            }
+
+        only_key = sorted_group_keys[0]
+        group_rows = groups[only_key]
+        members_mut: dict[str, set[str]] = {}
+        max_avail = None
+        for sid, code, avail_norm in group_rows:
+            if sid and code:
+                members_mut.setdefault(sid, set()).add(code)
+            if max_avail is None or avail_norm > max_avail:
+                max_avail = avail_norm
+
+        members_by_sector = {
+            sid: tuple(sorted(codes))
+            for sid, codes in sorted(members_mut.items())
+            if codes
+        }
+        cat_map = self.sector_catalog_map(source, 'industry', as_of_date=trade_date)
+        info_map = self.sector_catalog_map(source, 'industry', as_of_date=None)
+        sector_names = dict(info_map)
+        sector_names.update(cat_map)
+
+        digest = compute_members_digest(members_by_sector)
+        return {
+            'source': source,
+            'sector_type': 'industry',
+            'trade_date': trade_date.isoformat(),
+            'known_at': cutoff.isoformat(),
+            'status': 'ok',
+            'is_single_group': True,
+            'observed_at': group_dts[only_key].isoformat(),
+            'observed_at_groups': [only_key],
+            'available_at': max_avail.isoformat() if max_avail is not None else None,
+            'members_by_sector': members_by_sector,
+            'sector_names': sector_names,
+            'members_digest': digest,
+            'row_count': len(group_rows),
+            'sector_count': len(members_by_sector),
+        }
+
