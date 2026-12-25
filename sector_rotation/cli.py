@@ -14,7 +14,7 @@ from .storage.repository import SectorRepository
 def main(argv=None):
     parser = argparse.ArgumentParser(description='A 股热点轮动')
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'kline-backfill', 'benchmark-sync', 'select', 'regime', 'sector-capital'):
+    for command in ('probe', 'sync', 'rank', 'snapshot', 'heat', 'members-sync', 'kline-backfill', 'benchmark-sync', 'select', 'regime', 'sector-capital', 'watch-replay'):
         p = sub.add_parser(command)
         p.add_argument('--source', choices=['tdx'], default='tdx')
         if command in ('sync', 'rank', 'heat'):
@@ -93,6 +93,17 @@ def main(argv=None):
             p.add_argument('--html-output', type=Path, help='可选；配合 --judge 输出独立 M4-3 板块资金 HTML 报告路径')
             p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
             p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
+        if command == 'watch-replay':
+            p.add_argument('--db', type=Path, help='可选；指定 DuckDB 数据库路径（默认使用 Config.db_path）')
+            p.add_argument('--study', action='store_true', help='运行完整 P0/P1/P2 盈亏比改进单变量对照与滚动验证研究')
+            p.add_argument('--include-trades', action='store_true', help='回放输出包含逐笔交易明细与 P0 净收益统计')
+            p.add_argument('--tuning-ratio', type=float, default=0.65, help='调参区间占比（默认 0.65）')
+            p.add_argument('--min-rr', type=float, default=1.0, help='空间风险比过滤阈值（默认 1.0）')
+            p.add_argument('--cost-bps', type=float, default=20.0, help='主统计往返总摩擦成本基点（默认 20，同时输出 0/20/40）')
+            p.add_argument('--bootstrap', type=int, default=2000, help='配对分块重采样次数（默认 2000）')
+            p.add_argument('--seed', type=int, default=42, help='重采样随机种子（默认 42）')
+            p.add_argument('--json', action='store_true', dest='as_json', help='以 JSON 格式输出')
+            p.add_argument('--output', type=Path, help='可选；输出机读 JSON 路径')
     args = parser.parse_args(argv)
     if args.command == 'probe':
         from .providers.probe import probe
@@ -130,6 +141,11 @@ def main(argv=None):
             raise SystemExit(str(exc)) from exc
     cfg.prepare()
     db_path = str(args.db) if getattr(args, 'db', None) is not None else cfg.db_path
+    if args.command == 'watch-replay':
+        if not Path(db_path).exists():
+            raise SystemExit('数据库不存在，请先同步数据')
+        _run_watch_replay(db_path, args)
+        return
     if args.command in ('rank', 'heat', 'select', 'regime', 'sector-capital') and not Path(db_path).exists():
         raise SystemExit('数据库不存在，请先同步数据')
     read_only = (
@@ -878,6 +894,70 @@ def _run_kline_backfill(repo, args, cfg):
     )
     if result.get('failed'):
         raise SystemExit(1)
+
+
+def _run_watch_replay(db_path, args):
+    from .services.volume_price_watch import (
+        replay_volume_price_watch_duckdb,
+        run_payoff_study_duckdb,
+    )
+
+    if args.study:
+        result = run_payoff_study_duckdb(
+            db_path,
+            source=args.source,
+            tuning_ratio=args.tuning_ratio,
+            primary_cost_bps=args.cost_bps,
+            min_space_risk_ratio=args.min_rr,
+            n_bootstrap=args.bootstrap,
+            bootstrap_seed=args.seed,
+        )
+    else:
+        result = replay_volume_price_watch_duckdb(
+            db_path,
+            source=args.source,
+            tuning_ratio=args.tuning_ratio,
+            include_trade_details=bool(args.include_trades),
+        )
+
+    text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding='utf-8')
+    if args.as_json:
+        print(text)
+        return
+
+    print(
+        f"量价形态观察榜回放完成 | 数据截止: {result.get('data_cutoff_date')} | "
+        f"配置版本: {result.get('config_version')} | 区间: {result.get('date_range')}"
+    )
+    if args.study and isinstance(result.get('variants'), dict):
+        bps_key = f"{int(round(args.cost_bps))}bps"
+        for sp in ('tuning', 'holdout'):
+            print(f"\n=== {sp.upper()} ({bps_key}) ===")
+            for vn in (
+                'all_hits', 'passed_threshold', 'baseline_top20',
+                'only_a_displayed', 'only_a_top20_no_floor',
+                'rerank_in_pattern', 'filter_rr_1x_orig_order', 'filter_b_rr_1x',
+                'baseline_gap_filter', 'baseline_invalidation_stop',
+                'baseline_b_only_stop', 'filter_b_rr_1x_b_stop',
+            ):
+                m = (result['variants'].get(vn) or {}).get(sp, {}).get(bps_key) or {}
+                pr = f"{m['payoff_ratio']:.2f}" if m.get('payoff_ratio') is not None else 'NA'
+                exp = f"{m['net_expectancy'] * 100:+.2f}%" if m.get('net_expectancy') is not None else 'NA'
+                w5 = f"{m['worst_5pct_mean'] * 100:+.2f}%" if m.get('worst_5pct_mean') is not None else 'NA'
+                print(f"  {vn:<28} n={m.get('sample_count', 0):>4} PR={pr:<6} exp={exp:<8} w5={w5}")
+    else:
+        print(f"回放日数: {result.get('replay_days')} | 空榜率: {result.get('empty_board_ratio')}")
+        if 'payoff_summary' in result:
+            bps_key = f"{int(round(args.cost_bps))}bps"
+            for sp in ('tuning', 'holdout'):
+                m = result['payoff_summary'][sp]['by_cost_bps'].get(bps_key, {}).get('displayed_top20', {})
+                print(
+                    f"  {sp}: n={m.get('sample_count')} PR={m.get('payoff_ratio')} "
+                    f"exp={m.get('net_expectancy')} w5={m.get('worst_5pct_mean')}"
+                )
 
 
 if __name__ == '__main__': main()

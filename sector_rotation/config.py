@@ -130,6 +130,12 @@ class Config:
     signal_capital_lead_max_top3_conc: float = float(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MAX_TOP3_CONC', '0.75'))
     signal_capital_lead_min_close_days: int = int(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MIN_CLOSE_DAYS', '2'))
     signal_capital_lead_min_intraday_deltas: int = int(os.getenv('SECTOR_SIGNAL_CAP_LEAD_MIN_INTRADAY_DELTAS', '1'))
+    # Volume-price watchlist payoff improvement shadow & rollback controls
+    vp_watch_experiment_enabled: bool = _env_bool('VP_WATCH_EXPERIMENT_ENABLED', True)
+    vp_watch_active_version: str = os.getenv('VP_WATCH_ACTIVE_VERSION', 'baseline_v1')
+    vp_watch_experiment_mode: str = os.getenv('VP_WATCH_EXPERIMENT_MODE', 'filter_b_rr_1x')
+    vp_watch_experiment_min_rr: float = float(os.getenv('VP_WATCH_EXPERIMENT_MIN_RR', '1.0'))
+    vp_watch_snapshot_dir: str = os.getenv('VP_WATCH_SNAPSHOT_DIR', '')
 
     def prepare(self):
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)

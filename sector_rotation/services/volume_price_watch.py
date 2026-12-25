@@ -24,10 +24,27 @@ from .breadth import (
 from .calendar import SHANGHAI
 from .intraday_selection import FULL_TRADING_MINUTES, compute_intraday_projection
 from .stock_selector import _quantile, _stock_ma, locate_surge_pullback_window
+from .volume_price_payoff import (
+    DEFAULT_COST_BPS_GRID,
+    build_experimental_watch_selection,
+    compute_atr14,
+    compute_payoff_metrics,
+    compute_space_risk_metrics,
+    evaluate_intraday_close_retention,
+    evaluate_launch_gates,
+    paired_block_bootstrap,
+    save_intraday_watch_snapshot,
+    simulate_equal_budget_portfolio,
+    simulate_trade,
+    stratify_payoff_metrics,
+)
 
 
 PATTERN_A_CODE = "A"
 PATTERN_B_CODE = "B"
+VP_WATCH_BASELINE_VERSION = "baseline_v1"
+VP_WATCH_EXPERIMENTAL_VERSION = "payoff_exp_v1"
+VP_WATCH_CONFIG_VERSION = "vp_watch_v1_payoff_p0p2"
 PATTERN_LABELS: dict[str, str] = {
     "A": "放量小涨",
     "B": "缩量回调",
@@ -103,6 +120,8 @@ class PathAEval:
     bg_days: int = 20
     bg_return: float | None = None
     bg_amplitude: float | None = None
+    bg_high: float | None = None
+    today_low: float | None = None
     prev_close_pos: float | None = None
     pct_change: float | None = None
     vol_ratio_5d: float | None = None
@@ -124,6 +143,8 @@ class PathBEval:
     pullback_vol_ratio: float | None = None
     today_vol_ratio: float | None = None
     retracement: float | None = None
+    peak_close: float | None = None
+    pullback_min_low: float | None = None
     ma20: float | None = None
     prev_ma20: float | None = None
     volume_score: float = 0.0
@@ -551,6 +572,8 @@ def evaluate_path_a(
         bg_days=cfg.bg_window_days,
         bg_return=bg_ret,
         bg_amplitude=bg_amp,
+        bg_high=bg_high,
+        today_low=today_l,
         prev_close_pos=prev_pos,
         pct_change=pct_today,
         vol_ratio_5d=vol_ratio_5d,
@@ -682,6 +705,7 @@ def evaluate_path_b(
 
     # Pullback phase (peak_idx + 1 .. t_idx]: volume contraction & no high-volume dump day
     pullback_vols: list[float] = []
+    pullback_lows: list[float] = []
     for idx in range(peak_idx + 1, t_idx + 1):
         bar = by_day.get(days[idx])
         prev_bar = by_day.get(days[idx - 1])
@@ -690,6 +714,7 @@ def evaluate_path_b(
         vol = _finite_pos(bar.volume)
         curr_c = _finite_pos(bar.eff_close)
         prev_c = _finite_pos(prev_bar.eff_close)
+        curr_l = _finite_pos(bar.eff_low)
         if vol is None or curr_c is None or prev_c is None:
             return PathBEval(False, window_missing=True)
         day_pct = curr_c / prev_c - 1.0
@@ -705,8 +730,11 @@ def evaluate_path_b(
                 prev_ma20=prev_ma20,
             )
         pullback_vols.append(vol)
+        if curr_l is not None:
+            pullback_lows.append(curr_l)
 
     pullback_avg_vol = sum(pullback_vols) / len(pullback_vols)
+    pullback_min_low = min(pullback_lows) if len(pullback_lows) == len(pullback_vols) and pullback_lows else None
     v_ratio = pullback_avg_vol / u_avg_vol
     today_vol_ratio = today_v / u_avg_vol
     if v_ratio > cfg.b_max_pullback_vol_ratio + eps or today_vol_ratio > cfg.b_max_today_vol_ratio + eps:
@@ -739,6 +767,8 @@ def evaluate_path_b(
         pullback_vol_ratio=v_ratio,
         today_vol_ratio=today_vol_ratio,
         retracement=retracement,
+        peak_close=peak_close,
+        pullback_min_low=pullback_min_low,
         ma20=ma20,
         prev_ma20=prev_ma20,
         volume_score=vol_score,
@@ -837,6 +867,11 @@ def build_volume_price_watch(
     projection_factor: float | None = None,
     volume_unit_override: VolumeUnitCheck | None = None,
     return_all_hits: bool = False,
+    include_experiment: bool = False,
+    active_version: str = VP_WATCH_BASELINE_VERSION,
+    experiment_mode: str = "filter_b_rr_1x",
+    experiment_min_rr: float = 1.0,
+    experiment_version: str = VP_WATCH_EXPERIMENTAL_VERSION,
     _pre_indexed: Mapping[str, Mapping[date, StockDailyBar]] | None = None,
     _pre_valid_bar_counts: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
@@ -961,6 +996,21 @@ def build_volume_price_watch(
             else _finite(today.pct_change)
         )
 
+        # Space-to-Risk geometry strictly from data <= T (never uses T+1+)
+        atr14 = compute_atr14(by_day, days, period=14)
+        if primary_pattern == PATTERN_A_CODE:
+            res_px = ev_a.bg_high
+            inv_px = ev_a.today_low
+        else:
+            res_px = ev_b.peak_close
+            inv_px = ev_b.pullback_min_low
+        sr = compute_space_risk_metrics(
+            ref_close=today_c,
+            resistance=res_px,
+            invalidation=inv_px,
+            atr14=atr14,
+        )
+
         # Unified display metrics
         vol_ratio = ev_a.vol_ratio_5d if ev_a.passed else ev_b.surge_up_vol_ratio
         bg_or_pb_days = (
@@ -1004,6 +1054,12 @@ def build_volume_price_watch(
                 "score_b": round(score_b, 2) if score_b is not None else None,
                 "score_breakdown": primary_breakdown,
                 "close": round(float(today.close), 4) if today.close is not None else None,
+                "ref_close": sr["ref_close"],
+                "resistance": sr["resistance"],
+                "invalidation": sr["invalidation"],
+                "atr14": sr["atr14"],
+                "space_risk_ratio": sr["space_risk_ratio"],
+                "space_risk_status": sr["space_risk_status"],
                 "pct_change": round(pct_today, 4) if pct_today is not None else None,
                 "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
                 "vol_ratio_5d": round(ev_a.vol_ratio_5d, 2) if ev_a.vol_ratio_5d is not None else None,
@@ -1031,17 +1087,37 @@ def build_volume_price_watch(
     # Sort all hits by score desc, code asc (consistent rounding for tie-breaking)
     all_hits.sort(key=lambda item: (-item["score"], item["stock_code"]))
     passed_threshold = [item for item in all_hits if item["score_raw"] >= cfg.min_display_score - 1e-12]
-    displayed = [
+    baseline_displayed = [
         dict(item, rank=idx)
         for idx, item in enumerate(passed_threshold[: cfg.top_n], 1)
     ]
-    for item in displayed:
+    for item in baseline_displayed:
         item.pop("score_raw", None)
+
+    experiment_payload: dict[str, Any] | None = None
+    effective_active_version = VP_WATCH_BASELINE_VERSION
+    displayed = baseline_displayed
+    if include_experiment:
+        experiment_payload = build_experimental_watch_selection(
+            all_hits,
+            baseline_displayed,
+            mode=experiment_mode,
+            min_display_score=cfg.min_display_score,
+            top_n=cfg.top_n,
+            min_space_risk_ratio=experiment_min_rr,
+            version=experiment_version,
+        )
+        if active_version == experiment_version:
+            effective_active_version = experiment_version
+            displayed = list(experiment_payload["items"])
 
     status = "ready" if displayed else "empty"
     effective_time = quote_time or known_at
     payload: dict[str, Any] = {
         "schema_version": 1,
+        "config_version": VP_WATCH_CONFIG_VERSION,
+        "active_version": effective_active_version,
+        "baseline_version": VP_WATCH_BASELINE_VERSION,
         "status": status,
         "mode": "intraday" if is_intraday_estimate else report_status,
         "trade_date": as_of.isoformat(),
@@ -1070,6 +1146,10 @@ def build_volume_price_watch(
             + ("盘中成交量按已交易分钟线性折算为全天预估，未写回日线。" if is_intraday_estimate else "")
         ),
     }
+    if experiment_payload is not None:
+        payload["experiment"] = experiment_payload
+        if effective_active_version != VP_WATCH_BASELINE_VERSION:
+            payload["baseline_items"] = baseline_displayed
     if return_all_hits:
         payload["_all_hits"] = [
             {k: v for k, v in h.items() if k != "score_raw"} for h in all_hits
@@ -1340,6 +1420,11 @@ def resolve_volume_price_watch(
     quote_time: datetime | None = None,
     close_baseline_watch: Mapping[str, Any] | None = None,
     config: VolumePriceWatchConfig | None = None,
+    include_experiment: bool = False,
+    active_version: str = VP_WATCH_BASELINE_VERSION,
+    experiment_mode: str = "filter_b_rr_1x",
+    experiment_min_rr: float = 1.0,
+    experiment_version: str = VP_WATCH_EXPERIMENTAL_VERSION,
 ) -> dict[str, Any]:
     """Unified entry point for close and intraday volume-price watchlist computation."""
     cfg = config or VolumePriceWatchConfig()
@@ -1370,6 +1455,11 @@ def resolve_volume_price_watch(
             known_at=known_at,
             config=cfg,
             is_intraday_estimate=False,
+            include_experiment=include_experiment,
+            active_version=active_version,
+            experiment_mode=experiment_mode,
+            experiment_min_rr=experiment_min_rr,
+            experiment_version=experiment_version,
         )
 
     # Intraday branch
@@ -1398,6 +1488,11 @@ def resolve_volume_price_watch(
                 known_at=known_at,
                 config=cfg,
                 is_intraday_estimate=False,
+                include_experiment=include_experiment,
+                active_version=active_version,
+                experiment_mode=experiment_mode,
+                experiment_min_rr=experiment_min_rr,
+                experiment_version=experiment_version,
             )
         if fallback_payload is None or fallback_payload.get("status") == "unavailable":
             return make_unavailable_watch_payload(
@@ -1461,6 +1556,11 @@ def resolve_volume_price_watch(
         elapsed_minutes=proj.elapsed_minutes,
         projection_factor=factor,
         volume_unit_override=norm_unit,
+        include_experiment=include_experiment,
+        active_version=active_version,
+        experiment_mode=experiment_mode,
+        experiment_min_rr=experiment_min_rr,
+        experiment_version=experiment_version,
     )
 
 
@@ -1493,25 +1593,16 @@ def _summarize_forward_outcomes(records: Sequence[Mapping[str, Any]]) -> dict[st
     }
 
 
-def replay_volume_price_watch_duckdb(
+def _load_duckdb_replay_context(
     db_path: Any,
     *,
-    source: str = "tdx",
-    tuning_ratio: float = 0.65,
-    config: VolumePriceWatchConfig | None = None,
+    source: str,
+    cfg: VolumePriceWatchConfig,
 ) -> dict[str, Any]:
-    """Read-only daily historical replay on local DuckDB with strict tuning/holdout split & cross-boundary isolation.
-
-    Never backfills historical industry membership with current members; only uses exact PIT
-    industry snapshots on `trade_date == T` when present (otherwise neutral 5.0 '未知').
-    Forward outcomes are evaluated from `T+1 open` to `T+3 close` / `T+5 close` plus max
-    adverse excursion (min low over [T+1, T+5] vs T+1 open). Immature samples (<5 forward
-    trading days) and samples crossing the tuning->holdout boundary are strictly excluded.
-    """
+    """Read-only single-pass load of stock_daily and exact PIT industry snapshots from DuckDB."""
     from pathlib import Path
     import duckdb
 
-    cfg = config or VolumePriceWatchConfig()
     con = duckdb.connect(str(Path(db_path)), read_only=True)
     try:
         day_rows = con.execute(
@@ -1523,9 +1614,8 @@ def replay_volume_price_watch_duckdb(
             for r in day_rows
         ]
         if len(all_days) <= cfg.min_listing_bars:
-            return {"status": "insufficient_history", "total_days": len(all_days)}
+            return {"status": "insufficient_history", "total_days": len(all_days), "all_days": all_days}
 
-        # Load all daily bars once in read-only mode
         df = con.execute(
             """
             SELECT stock_code, trade_date, stock_name, market, open, high, low, close,
@@ -1539,7 +1629,6 @@ def replay_volume_price_watch_duckdb(
             [source],
         ).fetchall()
 
-        # Load PIT industry snapshots strictly keyed by exact trade_date (NO static backfill!)
         pit_rows = con.execute(
             """
             SELECT trade_date, sector_id, stock_code
@@ -1581,31 +1670,45 @@ def replay_volume_price_watch_duckdb(
         ld = row[16]
         if ld is not None and not isinstance(ld, date):
             ld = date.fromisoformat(str(ld)[:10])
-        bar = enrich_stock_bar(
-            StockDailyBar(
-                stock_code=str(row[0]),
-                trade_date=td,
-                stock_name=row[2],
-                market=int(row[3]) if row[3] is not None else None,
-                open=_finite(row[4]),
-                high=_finite(row[5]),
-                low=_finite(row[6]),
-                close=_finite(row[7]),
-                pre_close=_finite(row[8]),
-                pct_change=_finite(row[9]),
-                volume=_finite(row[10]),
-                amount=_finite(row[11]),
-                is_st=bool(row[12]) if row[12] is not None else None,
-                is_suspended=bool(row[13]) if row[13] is not None else None,
-                is_limit_up=bool(row[14]) if row[14] is not None else None,
-                is_limit_down=bool(row[15]) if row[15] is not None else None,
-                list_date=ld,
-                qfq_open=_finite(row[17]),
-                qfq_high=_finite(row[18]),
-                qfq_low=_finite(row[19]),
-                qfq_close=_finite(row[20]),
-                adj_factor=_finite(row[21]),
+        pct_val = _finite(row[9])
+        st_val = bool(row[12]) if row[12] is not None else None
+        susp_val = bool(row[13]) if row[13] is not None else None
+        lim_up_val = bool(row[14]) if row[14] is not None else None
+        lim_dn_val = bool(row[15]) if row[15] is not None else None
+        raw_bar = StockDailyBar(
+            stock_code=str(row[0]),
+            trade_date=td,
+            stock_name=row[2],
+            market=int(row[3]) if row[3] is not None else None,
+            open=_finite(row[4]),
+            high=_finite(row[5]),
+            low=_finite(row[6]),
+            close=_finite(row[7]),
+            pre_close=_finite(row[8]),
+            pct_change=pct_val,
+            volume=_finite(row[10]),
+            amount=_finite(row[11]),
+            is_st=st_val,
+            is_suspended=susp_val,
+            is_limit_up=lim_up_val,
+            is_limit_down=lim_dn_val,
+            list_date=ld,
+            qfq_open=_finite(row[17]),
+            qfq_high=_finite(row[18]),
+            qfq_low=_finite(row[19]),
+            qfq_close=_finite(row[20]),
+            adj_factor=_finite(row[21]),
+        )
+        bar = (
+            raw_bar
+            if (
+                pct_val is not None
+                and st_val is not None
+                and susp_val is not None
+                and lim_up_val is not None
+                and lim_dn_val is not None
             )
+            else enrich_stock_bar(raw_bar)
         )
         indexed_all.setdefault(bar.stock_code, {})[td] = bar
         bar_lookup[(bar.stock_code, td)] = bar
@@ -1617,7 +1720,6 @@ def replay_volume_price_watch_duckdb(
     max_day_cnt = max((len(v) for v in codes_by_day.values()), default=0)
     total_stocks_cnt = len(indexed_all)
 
-    # Accumulate per-stock valid bar counts across all_days to find exact eligible replay days
     cum_counts: dict[str, int] = {}
     counts_snapshot_by_day: dict[date, dict[str, int]] = {}
     eval_days: list[date] = []
@@ -1629,6 +1731,130 @@ def replay_volume_price_watch_duckdb(
             if ge60 >= max(50, int(total_stocks_cnt * 0.5)):
                 eval_days.append(d)
                 counts_snapshot_by_day[d] = dict(cum_counts)
+
+    return {
+        "status": "ok",
+        "all_days": all_days,
+        "day_to_idx": day_to_idx,
+        "indexed_all": indexed_all,
+        "bar_lookup": bar_lookup,
+        "eval_days": eval_days,
+        "counts_snapshot_by_day": counts_snapshot_by_day,
+        "pit_industry_by_day": pit_industry_by_day,
+        "industry_names": industry_names,
+    }
+
+
+def _build_trade_detail_record(
+    *,
+    hit: Mapping[str, Any],
+    signal_date: date,
+    split_name: str,
+    pit_industry_available: bool,
+    all_hits_rank: int,
+    passed_rank: int | None,
+    orig_rank: int | None,
+    sim: Mapping[str, Any],
+    sim_t3: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble deduplicated (trade_date, stock_code) trade detail record attributed to primary_pattern."""
+    rec = {
+        "trade_date": signal_date.isoformat(),
+        "split": split_name,
+        "stock_code": str(hit["stock_code"]),
+        "stock_name": hit.get("stock_name"),
+        "primary_pattern": str(hit["primary_pattern"]),
+        "pattern_key": str(hit["pattern_key"]),
+        "is_dual_hit": len(hit.get("hit_patterns") or []) > 1,
+        "hit_patterns": list(hit.get("hit_patterns") or []),
+        "background_type": hit.get("background_type"),
+        "pullback_days": hit.get("pullback_days"),
+        "score": float(hit["score"]),
+        "score_a": hit.get("score_a"),
+        "score_b": hit.get("score_b"),
+        "score_breakdown": dict(hit.get("score_breakdown") or {}),
+        "all_hits_rank": all_hits_rank,
+        "passed_threshold_rank": passed_rank,
+        "original_rank": orig_rank,
+        "rank": orig_rank,
+        "in_all_hits": True,
+        "in_passed_threshold": passed_rank is not None,
+        "in_displayed_top20": orig_rank is not None,
+        "pit_industry_available": pit_industry_available,
+        "industry_breadth_known": bool(hit.get("industry_breadth_known")),
+        "industry_name": hit.get("industry_name"),
+        "ref_close": hit.get("ref_close"),
+        "resistance": hit.get("resistance"),
+        "invalidation": hit.get("invalidation"),
+        "atr14": hit.get("atr14"),
+        "space_risk_ratio": hit.get("space_risk_ratio"),
+        "space_risk_status": hit.get("space_risk_status"),
+        "entry_date": sim.get("entry_date"),
+        "entry_price_eff": sim.get("entry_price_eff"),
+        "entry_price_raw": sim.get("entry_price_raw"),
+        "entry_status": sim.get("entry_status"),
+        "exit_date": sim.get("exit_date"),
+        "exit_price_eff": sim.get("exit_price_eff"),
+        "exit_price_raw": sim.get("exit_price_raw"),
+        "exit_reason": sim.get("exit_reason"),
+        "hold_days_target": sim.get("hold_days_target"),
+        "hold_days_actual": sim.get("hold_days_actual"),
+        "delayed_exit_days": sim.get("delayed_exit_days"),
+        "is_open_at_end": sim.get("is_open_at_end"),
+        "unrealized_return": sim.get("unrealized_return"),
+        "data_missing_flag": sim.get("data_missing_flag"),
+        "continuity_ok": sim.get("continuity_ok"),
+        "cross_boundary_excluded": sim.get("cross_boundary_excluded"),
+        "gross_return": sim.get("gross_return"),
+        "net_returns": dict(sim.get("net_returns") or {}),
+        "mfe": sim.get("mfe"),
+        "mae": sim.get("mae"),
+        "gap_recomputed_rr": sim.get("gap_recomputed_rr"),
+        "gap_opportunity_cost_gross": sim.get("gap_opportunity_cost_gross"),
+        "gap_opportunity_cost_net": dict(sim.get("gap_opportunity_cost_net") or {}),
+    }
+    if sim_t3 is not None:
+        rec["t3_entry_status"] = sim_t3.get("entry_status")
+        rec["t3_exit_date"] = sim_t3.get("exit_date")
+        rec["t3_exit_reason"] = sim_t3.get("exit_reason")
+        rec["t3_gross_return"] = sim_t3.get("gross_return")
+        rec["t3_net_returns"] = dict(sim_t3.get("net_returns") or {})
+        rec["t3_is_open_at_end"] = sim_t3.get("is_open_at_end")
+    return rec
+
+
+def replay_volume_price_watch_duckdb(
+    db_path: Any,
+    *,
+    source: str = "tdx",
+    tuning_ratio: float = 0.65,
+    config: VolumePriceWatchConfig | None = None,
+    include_trade_details: bool = False,
+    cost_bps_grid: Sequence[float] = DEFAULT_COST_BPS_GRID,
+    hold_days: int = 5,
+    exit_mode: str = "fixed",
+    gap_filter: bool = False,
+    min_gap_rr: float = 1.0,
+) -> dict[str, Any]:
+    """Read-only daily historical replay on local DuckDB with strict tuning/holdout split & cross-boundary isolation.
+
+    Preserves legacy gross return output (`outcomes`) while optionally producing P0 deduplicated
+    trade-level execution records (`trade_details` / `trade_details_t3`) and comparable payoff
+    metrics across 0 / 20 / 40 bps round-trip friction sensitivity.
+    """
+    cfg = config or VolumePriceWatchConfig()
+    ctx = _load_duckdb_replay_context(db_path, source=source, cfg=cfg)
+    if ctx["status"] != "ok":
+        return {"status": ctx["status"], "total_days": ctx["total_days"]}
+
+    all_days: list[date] = ctx["all_days"]
+    day_to_idx: dict[date, int] = ctx["day_to_idx"]
+    indexed_all: dict[str, dict[date, StockDailyBar]] = ctx["indexed_all"]
+    bar_lookup: dict[tuple[str, date], StockDailyBar] = ctx["bar_lookup"]
+    eval_days: list[date] = ctx["eval_days"]
+    counts_snapshot_by_day: dict[date, dict[str, int]] = ctx["counts_snapshot_by_day"]
+    pit_industry_by_day: dict[date, dict[str, list[str]]] = ctx["pit_industry_by_day"]
+    industry_names: dict[str, str] = ctx["industry_names"]
 
     split_idx = max(1, int(len(eval_days) * tuning_ratio))
     tuning_days = eval_days[:split_idx]
@@ -1647,6 +1873,9 @@ def replay_volume_price_watch_duckdb(
     }
     immature_excluded = 0
     cross_boundary_excluded = 0
+
+    trade_details: list[dict[str, Any]] = []
+    trade_details_t3: list[dict[str, Any]] = []
 
     for d in eval_days:
         t_idx = day_to_idx[d]
@@ -1668,7 +1897,14 @@ def replay_volume_price_watch_duckdb(
         )
         sm = res["summary"]
         all_hits = res.get("_all_hits") or []
-        displayed_codes = {it["stock_code"] for it in res["items"]}
+        displayed_rank_map = {str(it["stock_code"]): int(it["rank"]) for it in res["items"]}
+        displayed_codes = set(displayed_rank_map.keys())
+        passed_rank_map: dict[str, int] = {}
+        p_rank = 0
+        for h in all_hits:
+            if float(h["score"]) >= cfg.min_display_score - 1e-12:
+                p_rank += 1
+                passed_rank_map[str(h["stock_code"])] = p_rank
 
         daily_records.append(
             {
@@ -1691,7 +1927,76 @@ def replay_volume_price_watch_duckdb(
             if h.get("score_b") is not None:
                 score_b_samples.append(float(h["score_b"]))
 
-        # Forward return evaluation: T+1 open -> T+3 close & T+5 close + MAE over [T+1, T+5]
+        # P0 trade-level execution simulation (deduplicated by date & code, primary_pattern attribution)
+        if include_trade_details:
+            max_win_end = tuning_end if (split_name == "tuning" and holdout_start is not None) else None
+            seen_codes: set[str] = set()
+            for all_rank, h in enumerate(all_hits, 1):
+                code = str(h["stock_code"])
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                sim5 = simulate_trade(
+                    code=code,
+                    signal_date=d,
+                    all_days=all_days,
+                    day_to_idx=day_to_idx,
+                    bar_lookup=bar_lookup,
+                    hold_days=hold_days,
+                    exit_mode=exit_mode,
+                    resistance=h.get("resistance"),
+                    invalidation=h.get("invalidation"),
+                    atr14=h.get("atr14"),
+                    space_risk_status=h.get("space_risk_status"),
+                    gap_filter=gap_filter,
+                    min_gap_rr=min_gap_rr,
+                    cost_bps_grid=cost_bps_grid,
+                    max_window_end_date=max_win_end,
+                )
+                sim3 = simulate_trade(
+                    code=code,
+                    signal_date=d,
+                    all_days=all_days,
+                    day_to_idx=day_to_idx,
+                    bar_lookup=bar_lookup,
+                    hold_days=3,
+                    exit_mode="fixed",
+                    resistance=h.get("resistance"),
+                    invalidation=h.get("invalidation"),
+                    atr14=h.get("atr14"),
+                    space_risk_status=h.get("space_risk_status"),
+                    gap_filter=gap_filter,
+                    min_gap_rr=min_gap_rr,
+                    cost_bps_grid=cost_bps_grid,
+                    max_window_end_date=max_win_end,
+                )
+                trade_details.append(
+                    _build_trade_detail_record(
+                        hit=h,
+                        signal_date=d,
+                        split_name=split_name,
+                        pit_industry_available=pit_ind is not None,
+                        all_hits_rank=all_rank,
+                        passed_rank=passed_rank_map.get(code),
+                        orig_rank=displayed_rank_map.get(code),
+                        sim=sim5,
+                        sim_t3=sim3,
+                    )
+                )
+                trade_details_t3.append(
+                    _build_trade_detail_record(
+                        hit=h,
+                        signal_date=d,
+                        split_name=split_name,
+                        pit_industry_available=pit_ind is not None,
+                        all_hits_rank=all_rank,
+                        passed_rank=passed_rank_map.get(code),
+                        orig_rank=displayed_rank_map.get(code),
+                        sim=sim3,
+                    )
+                )
+
+        # Legacy gross forward return evaluation: T+1 open -> T+3 close & T+5 close + MAE over [T+1, T+5]
         if t_idx + 5 >= len(all_days):
             immature_excluded += len(all_hits)
             continue
@@ -1764,8 +2069,21 @@ def replay_volume_price_watch_duckdb(
     n_days = len(daily_records)
     empty_days = sum(1 for r in daily_records if r["displayed"] == 0)
     pit_days = sum(1 for r in daily_records if r["pit_industry_available"])
-    return {
+    result: dict[str, Any] = {
         "status": "completed",
+        "data_cutoff_date": all_days[-1].isoformat() if all_days else None,
+        "config_version": VP_WATCH_CONFIG_VERSION,
+        "replay_params": {
+            "source": source,
+            "tuning_ratio": tuning_ratio,
+            "top_n": cfg.top_n,
+            "min_display_score": cfg.min_display_score,
+            "hold_days": hold_days,
+            "exit_mode": exit_mode,
+            "gap_filter": gap_filter,
+            "min_gap_rr": min_gap_rr,
+            "cost_bps_grid": [float(x) for x in cost_bps_grid],
+        },
         "replay_days": n_days,
         "date_range": [eval_days[0].isoformat(), eval_days[-1].isoformat()] if eval_days else [],
         "tuning_range": [tuning_days[0].isoformat(), tuning_days[-1].isoformat()] if tuning_days else [],
@@ -1798,3 +2116,675 @@ def replay_volume_price_watch_duckdb(
             f"回放期 {n_days} 日中仅 {pit_days} 日具备点时行业成分快照（严禁静态回填），其余日期行业分给中性 5 分并标未知。"
         ),
     }
+
+    if include_trade_details:
+        payoff_summary: dict[str, Any] = {}
+        for split in ("tuning", "holdout"):
+            split_days_recs = [r for r in daily_records if r["split"] == split]
+            s_total_days = len(split_days_recs)
+            s_empty_days = sum(1 for r in split_days_recs if r["displayed"] == 0)
+            s_trades = [t for t in trade_details if t["split"] == split]
+            s_trades_t3 = [t for t in trade_details_t3 if t["split"] == split]
+            groups = {
+                "all_hits": s_trades,
+                "passed_threshold": [t for t in s_trades if t["in_passed_threshold"]],
+                "displayed_top20": [t for t in s_trades if t["in_displayed_top20"]],
+                "displayed_a": [t for t in s_trades if t["in_displayed_top20"] and t["primary_pattern"] == "A"],
+                "displayed_b": [t for t in s_trades if t["in_displayed_top20"] and t["primary_pattern"] == "B"],
+            }
+            payoff_summary[split] = {
+                "by_cost_bps": {
+                    f"{int(round(bps))}bps": {
+                        gname: compute_payoff_metrics(
+                            gtrades,
+                            cost_bps=bps,
+                            total_eval_days=s_total_days,
+                            empty_board_days=s_empty_days if gname == "displayed_top20" else None,
+                        )
+                        for gname, gtrades in groups.items()
+                    }
+                    for bps in cost_bps_grid
+                },
+                "t3_auxiliary_displayed_top20": {
+                    f"{int(round(bps))}bps": compute_payoff_metrics(
+                        [t for t in s_trades_t3 if t["in_displayed_top20"]],
+                        cost_bps=bps,
+                        total_eval_days=s_total_days,
+                    )
+                    for bps in cost_bps_grid
+                },
+                "stratified_all_hits_20bps": stratify_payoff_metrics(s_trades, cost_bps=20.0),
+                "stratified_displayed_top20_20bps": stratify_payoff_metrics(
+                    groups["displayed_top20"], cost_bps=20.0
+                ),
+            }
+        result["payoff_summary"] = payoff_summary
+        result["trade_details"] = trade_details
+        result["trade_details_t3"] = trade_details_t3
+
+    return result
+
+
+def run_payoff_study_duckdb(
+    db_path: Any,
+    *,
+    source: str = "tdx",
+    tuning_ratio: float = 0.65,
+    config: VolumePriceWatchConfig | None = None,
+    cost_bps_grid: Sequence[float] = DEFAULT_COST_BPS_GRID,
+    primary_cost_bps: float = 20.0,
+    min_space_risk_ratio: float = 1.0,
+    n_bootstrap: int = 2000,
+    bootstrap_seed: int = 42,
+    rolling_windows: int = 3,
+) -> dict[str, Any]:
+    """Run the full P0 + P1 + P2 controlled payoff improvement study on local DuckDB (read-only).
+
+    Runs in a single pass over daily signals and evaluates:
+    - P0: Baseline vs All Hits vs Passed Threshold, sub-patterns (A_sideways, A_downtrend, B_pb1, B_pb2_5),
+      score buckets (<70, [70,75), [75,80), >=80), industry availability, 0/20/40 bps, T+3 auxiliary.
+    - Diagnostic Controls: `only_a_displayed` and `only_a_top20_no_floor`.
+    - P1 Selection (fixed T+5):
+      * `rerank_in_pattern` (reports Top 5, Top 10, Top 20 + set-change day count)
+      * `filter_rr_1x_orig_order` & `filter_rr_1x` (all patterns RR >= threshold, plus <20-stock dates)
+      * `filter_b_rr_1x` & `filter_b_rr_1x_rerank` (fix A, filter B by RR >= threshold)
+    - P1 Next-Day Gap (execution simulation ONLY):
+      * `baseline_gap_filter` & `filter_b_gap_filter` with opportunity cost of skipped trades.
+    - P1 Exit (locked entry signals, earliest T+2 open):
+      * `baseline_invalidation_stop` (A+B)
+      * `b_only_invalidation_stop` (fix A at T+5, invalidation stop on B)
+      * `filter_b_rr_1x_plus_b_stop` (combined B filter + B invalidation stop)
+    - P2 Validation:
+      * Rolling time-series windows (strictly isolated by max actual hold days)
+      * Paired contiguous block bootstrap 95% CIs (block >= max actual hold days)
+      * Daily equal-budget portfolio Max Drawdown check (no duplicate holding, idle cash)
+      * Launch-gate audit (marked diagnostic_only on already-seen historical holdout).
+    """
+    cfg = config or VolumePriceWatchConfig()
+    ctx = _load_duckdb_replay_context(db_path, source=source, cfg=cfg)
+    if ctx["status"] != "ok":
+        return {"status": ctx["status"], "total_days": ctx["total_days"]}
+
+    all_days: list[date] = ctx["all_days"]
+    day_to_idx: dict[date, int] = ctx["day_to_idx"]
+    indexed_all: dict[str, dict[date, StockDailyBar]] = ctx["indexed_all"]
+    bar_lookup: dict[tuple[str, date], StockDailyBar] = ctx["bar_lookup"]
+    eval_days: list[date] = ctx["eval_days"]
+    counts_snapshot_by_day: dict[date, dict[str, int]] = ctx["counts_snapshot_by_day"]
+    pit_industry_by_day: dict[date, dict[str, list[str]]] = ctx["pit_industry_by_day"]
+    industry_names: dict[str, str] = ctx["industry_names"]
+
+    split_idx = max(1, int(len(eval_days) * tuning_ratio))
+    tuning_days = eval_days[:split_idx]
+    holdout_days = eval_days[split_idx:]
+    tuning_end = tuning_days[-1] if tuning_days else None
+    holdout_start = holdout_days[0] if holdout_days else None
+
+    # Step 1: Collect daily signals & baseline + experimental selections (strictly <= T)
+    daily_payloads: list[dict[str, Any]] = []
+    for d in eval_days:
+        t_idx = day_to_idx[d]
+        split_name = "tuning" if (tuning_end is not None and d <= tuning_end) else "holdout"
+        pit_ind = pit_industry_by_day.get(d)
+        window_days = all_days[max(0, t_idx - 70) : t_idx + 1]
+        res = build_volume_price_watch(
+            {},
+            window_days,
+            as_of=d,
+            industry_members=pit_ind,
+            industry_names=industry_names if pit_ind else None,
+            report_status="close",
+            config=cfg,
+            return_all_hits=True,
+            _pre_indexed=indexed_all,
+            _pre_valid_bar_counts=counts_snapshot_by_day[d],
+        )
+        all_hits = res.get("_all_hits") or []
+        baseline_items = res["items"]
+        daily_payloads.append(
+            {
+                "trade_date": d,
+                "split": split_name,
+                "pit_industry_available": pit_ind is not None,
+                "all_hits": all_hits,
+                "baseline_items": baseline_items,
+                "baseline_lt_20": len(baseline_items) < cfg.top_n,
+            }
+        )
+
+    def _simulate_item_list(
+        items: Sequence[Mapping[str, Any]],
+        *,
+        signal_date: date,
+        split_name: str,
+        pit_ind_avail: bool,
+        hold_days: int = 5,
+        exit_mode: str = "fixed",
+        exit_mode_by_pattern: Mapping[str, str] | None = None,
+        gap_filter: bool = False,
+        max_window_end_date: date | None = None,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for idx, it in enumerate(items, 1):
+            code = str(it["stock_code"])
+            if code in seen:
+                continue
+            seen.add(code)
+            pat = str(it.get("primary_pattern") or "A")
+            eff_exit_mode = (exit_mode_by_pattern or {}).get(pat, exit_mode)
+            sim = simulate_trade(
+                code=code,
+                signal_date=signal_date,
+                all_days=all_days,
+                day_to_idx=day_to_idx,
+                bar_lookup=bar_lookup,
+                hold_days=hold_days,
+                exit_mode=eff_exit_mode,
+                resistance=it.get("resistance"),
+                invalidation=it.get("invalidation"),
+                atr14=it.get("atr14"),
+                space_risk_status=it.get("space_risk_status"),
+                gap_filter=gap_filter,
+                min_gap_rr=min_space_risk_ratio,
+                cost_bps_grid=cost_bps_grid,
+                max_window_end_date=max_window_end_date,
+            )
+            rec = _build_trade_detail_record(
+                hit=it,
+                signal_date=signal_date,
+                split_name=split_name,
+                pit_industry_available=pit_ind_avail,
+                all_hits_rank=idx,
+                passed_rank=idx,
+                orig_rank=it.get("orig_rank", it.get("rank", idx)),
+                sim=sim,
+            )
+            rec["rank"] = idx
+            out.append(rec)
+        return out
+
+    # Variant definitions
+    selection_modes = [
+        "only_a_displayed",
+        "only_a_top20_no_floor",
+        "rerank_in_pattern",
+        "filter_rr_1x_orig_order",
+        "filter_rr_1x",
+        "filter_b_rr_1x",
+        "filter_b_rr_1x_rerank",
+    ]
+    variant_trades: dict[str, dict[str, list[dict[str, Any]]]] = {
+        name: {"tuning": [], "holdout": []}
+        for name in (
+            "all_hits",
+            "passed_threshold",
+            "baseline_top20",
+            "baseline_top20_t3",
+            "baseline_top5",
+            "baseline_top10",
+            "rerank_in_pattern_top5",
+            "rerank_in_pattern_top10",
+            "baseline_gap_filter",
+            "filter_b_rr_1x_gap_filter",
+            "baseline_invalidation_stop",
+            "baseline_b_only_stop",
+            "filter_b_rr_1x_b_stop",
+            "filter_b_rr_1x_all_stop",
+            "filter_rr_1x_orig_order_lt20_days",
+            "baseline_lt20_days",
+            *selection_modes,
+        )
+    }
+    empty_days_by_variant: dict[str, dict[str, int]] = {
+        name: {"tuning": 0, "holdout": 0} for name in variant_trades
+    }
+    rerank_set_changed_days = {"tuning": 0, "holdout": 0}
+    rerank_order_changed_days = {"tuning": 0, "holdout": 0}
+    lt20_days_count = {"tuning": 0, "holdout": 0}
+
+    for dp in daily_payloads:
+        d: date = dp["trade_date"]
+        sp: str = dp["split"]
+        pit_ok: bool = dp["pit_industry_available"]
+        all_hits: list[dict[str, Any]] = dp["all_hits"]
+        baseline_items: list[dict[str, Any]] = dp["baseline_items"]
+        passed_items = [h for h in all_hits if float(h["score"]) >= cfg.min_display_score - 1e-12]
+        max_win_end = tuning_end if (sp == "tuning" and holdout_start is not None) else None
+
+        if dp["baseline_lt_20"]:
+            lt20_days_count[sp] += 1
+
+        # P0 base pools
+        for vname, pool, hd in (
+            ("all_hits", all_hits, 5),
+            ("passed_threshold", passed_items, 5),
+            ("baseline_top20", baseline_items, 5),
+            ("baseline_top20_t3", baseline_items, 3),
+            ("baseline_top5", baseline_items[:5], 5),
+            ("baseline_top10", baseline_items[:10], 5),
+        ):
+            if not pool:
+                empty_days_by_variant[vname][sp] += 1
+            variant_trades[vname][sp].extend(
+                _simulate_item_list(
+                    pool,
+                    signal_date=d,
+                    split_name=sp,
+                    pit_ind_avail=pit_ok,
+                    hold_days=hd,
+                    exit_mode="fixed",
+                    max_window_end_date=max_win_end,
+                )
+            )
+
+        # Selection experiments (fixed T+5)
+        exp_cache: dict[str, dict[str, Any]] = {}
+        for mode in selection_modes:
+            exp = build_experimental_watch_selection(
+                all_hits,
+                baseline_items,
+                mode=mode,
+                min_display_score=cfg.min_display_score,
+                top_n=cfg.top_n,
+                min_space_risk_ratio=min_space_risk_ratio,
+            )
+            exp_cache[mode] = exp
+            e_items = exp["items"]
+            if not e_items:
+                empty_days_by_variant[mode][sp] += 1
+            variant_trades[mode][sp].extend(
+                _simulate_item_list(
+                    e_items,
+                    signal_date=d,
+                    split_name=sp,
+                    pit_ind_avail=pit_ok,
+                    hold_days=5,
+                    exit_mode="fixed",
+                    max_window_end_date=max_win_end,
+                )
+            )
+
+        # Track rerank Top 5 / Top 10 & set-change days
+        rr_exp = exp_cache["rerank_in_pattern"]
+        if rr_exp["set_changed_vs_baseline"]:
+            rerank_set_changed_days[sp] += 1
+        if rr_exp["order_changed_vs_baseline"]:
+            rerank_order_changed_days[sp] += 1
+        for k_n, vn in ((5, "rerank_in_pattern_top5"), (10, "rerank_in_pattern_top10")):
+            sub = rr_exp["items"][:k_n]
+            if not sub:
+                empty_days_by_variant[vn][sp] += 1
+            variant_trades[vn][sp].extend(
+                _simulate_item_list(
+                    sub,
+                    signal_date=d,
+                    split_name=sp,
+                    pit_ind_avail=pit_ok,
+                    hold_days=5,
+                    exit_mode="fixed",
+                    max_window_end_date=max_win_end,
+                )
+            )
+
+        # Subset of dates where baseline < 20 stocks (for <1x RR filter inspection)
+        if dp["baseline_lt_20"]:
+            variant_trades["baseline_lt20_days"][sp].extend(
+                _simulate_item_list(
+                    baseline_items,
+                    signal_date=d,
+                    split_name=sp,
+                    pit_ind_avail=pit_ok,
+                    hold_days=5,
+                    exit_mode="fixed",
+                    max_window_end_date=max_win_end,
+                )
+            )
+            variant_trades["filter_rr_1x_orig_order_lt20_days"][sp].extend(
+                _simulate_item_list(
+                    exp_cache["filter_rr_1x_orig_order"]["items"],
+                    signal_date=d,
+                    split_name=sp,
+                    pit_ind_avail=pit_ok,
+                    hold_days=5,
+                    exit_mode="fixed",
+                    max_window_end_date=max_win_end,
+                )
+            )
+
+        # P1 Next-day gap filter experiments (execution simulation only)
+        variant_trades["baseline_gap_filter"][sp].extend(
+            _simulate_item_list(
+                baseline_items,
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode="fixed",
+                gap_filter=True,
+                max_window_end_date=max_win_end,
+            )
+        )
+        variant_trades["filter_b_rr_1x_gap_filter"][sp].extend(
+            _simulate_item_list(
+                exp_cache["filter_b_rr_1x"]["items"],
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode="fixed",
+                gap_filter=True,
+                max_window_end_date=max_win_end,
+            )
+        )
+
+        # P1 Exit rule experiments (locked entry signals)
+        variant_trades["baseline_invalidation_stop"][sp].extend(
+            _simulate_item_list(
+                baseline_items,
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode="invalidation_stop",
+                max_window_end_date=max_win_end,
+            )
+        )
+        variant_trades["baseline_b_only_stop"][sp].extend(
+            _simulate_item_list(
+                baseline_items,
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode_by_pattern={"A": "fixed", "B": "invalidation_stop"},
+                max_window_end_date=max_win_end,
+            )
+        )
+        variant_trades["filter_b_rr_1x_b_stop"][sp].extend(
+            _simulate_item_list(
+                exp_cache["filter_b_rr_1x"]["items"],
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode_by_pattern={"A": "fixed", "B": "invalidation_stop"},
+                max_window_end_date=max_win_end,
+            )
+        )
+        variant_trades["filter_b_rr_1x_all_stop"][sp].extend(
+            _simulate_item_list(
+                exp_cache["filter_b_rr_1x"]["items"],
+                signal_date=d,
+                split_name=sp,
+                pit_ind_avail=pit_ok,
+                hold_days=5,
+                exit_mode="invalidation_stop",
+                max_window_end_date=max_win_end,
+            )
+        )
+
+    split_day_counts = {"tuning": len(tuning_days), "holdout": len(holdout_days)}
+    split_ordered_dates = {
+        "tuning": [d.isoformat() for d in tuning_days],
+        "holdout": [d.isoformat() for d in holdout_days],
+    }
+
+    # Summarize all variants across 0 / 20 / 40 bps
+    variants_summary: dict[str, dict[str, Any]] = {}
+    for vname, sp_map in variant_trades.items():
+        variants_summary[vname] = {}
+        for sp in ("tuning", "holdout"):
+            variants_summary[vname][sp] = {
+                f"{int(round(bps))}bps": compute_payoff_metrics(
+                    sp_map[sp],
+                    cost_bps=bps,
+                    total_eval_days=split_day_counts[sp],
+                    empty_board_days=empty_days_by_variant[vname][sp],
+                )
+                for bps in cost_bps_grid
+            }
+
+    # P0 Stratifications at primary_cost_bps
+    p0_stratified = {
+        sp: {
+            "all_hits": stratify_payoff_metrics(variant_trades["all_hits"][sp], cost_bps=primary_cost_bps),
+            "passed_threshold": stratify_payoff_metrics(variant_trades["passed_threshold"][sp], cost_bps=primary_cost_bps),
+            "baseline_top20": stratify_payoff_metrics(variant_trades["baseline_top20"][sp], cost_bps=primary_cost_bps),
+        }
+        for sp in ("tuning", "holdout")
+    }
+
+    # P1 Exit counterfactual analysis: did stop-loss cut big winners?
+    exit_impact: dict[str, Any] = {}
+    for sp in ("tuning", "holdout"):
+        base_map = {(t["trade_date"], t["stock_code"]): t for t in variant_trades["baseline_top20"][sp]}
+        stop_trades = variant_trades["baseline_invalidation_stop"][sp]
+        stopped_deltas: list[float] = []
+        cut_big_winners_ge_10pct = 0
+        saved_big_losers_le_neg10pct = 0
+        for st in stop_trades:
+            if not str(st.get("exit_reason") or "").startswith("invalidation_stop"):
+                continue
+            bt = base_map.get((st["trade_date"], st["stock_code"]))
+            if bt is None or bt.get("gross_return") is None or st.get("gross_return") is None:
+                continue
+            b_r = float(bt["gross_return"])
+            s_r = float(st["gross_return"])
+            stopped_deltas.append(s_r - b_r)
+            if b_r >= 0.10:
+                cut_big_winners_ge_10pct += 1
+            if b_r <= -0.10 and s_r > b_r:
+                saved_big_losers_le_neg10pct += 1
+        exit_impact[sp] = {
+            "stopped_count": len(stopped_deltas),
+            "avg_stop_minus_t5_gross": round(sum(stopped_deltas) / len(stopped_deltas), 5) if stopped_deltas else None,
+            "cut_big_winners_ge_10pct": cut_big_winners_ge_10pct,
+            "saved_big_losers_le_neg10pct": saved_big_losers_le_neg10pct,
+        }
+
+    # P2 Paired block bootstrap, portfolio MDD & launch gates for key candidates vs baseline_top20
+    candidate_names = [
+        "only_a_displayed",
+        "only_a_top20_no_floor",
+        "rerank_in_pattern",
+        "filter_rr_1x_orig_order",
+        "filter_rr_1x",
+        "filter_b_rr_1x",
+        "filter_b_rr_1x_rerank",
+        "baseline_gap_filter",
+        "baseline_invalidation_stop",
+        "baseline_b_only_stop",
+        "filter_b_rr_1x_b_stop",
+        "filter_b_rr_1x_all_stop",
+    ]
+    p2_comparisons: dict[str, dict[str, Any]] = {}
+    base_portfolio_by_split = {
+        sp: simulate_equal_budget_portfolio(
+            all_days,
+            variant_trades["baseline_top20"][sp],
+            bar_lookup,
+            cost_bps=primary_cost_bps,
+        )
+        for sp in ("tuning", "holdout")
+    }
+
+    for cname in candidate_names:
+        p2_comparisons[cname] = {}
+        for sp in ("tuning", "holdout"):
+            b_trades = variant_trades["baseline_top20"][sp]
+            c_trades = variant_trades[cname][sp]
+            max_hold = max(
+                [5]
+                + [int(t["hold_days_actual"]) for t in b_trades + c_trades if t.get("hold_days_actual") is not None]
+            )
+            boot = paired_block_bootstrap(
+                split_ordered_dates[sp],
+                b_trades,
+                c_trades,
+                cost_bps=primary_cost_bps,
+                block_size=max_hold,
+                n_resamples=n_bootstrap,
+                seed=bootstrap_seed,
+            )
+            c_port = simulate_equal_budget_portfolio(
+                all_days,
+                c_trades,
+                bar_lookup,
+                cost_bps=primary_cost_bps,
+            )
+            key_prim = f"{int(round(primary_cost_bps))}bps"
+            gates = evaluate_launch_gates(
+                baseline_metrics=variants_summary["baseline_top20"][sp][key_prim],
+                experimental_metrics=variants_summary[cname][sp][key_prim],
+                experimental_metrics_40bps=variants_summary[cname][sp]["40bps"],
+                bootstrap_result=boot,
+                baseline_portfolio=base_portfolio_by_split[sp],
+                experimental_portfolio=c_port,
+                is_diagnostic_only=True,
+            )
+            p2_comparisons[cname][sp] = {
+                "block_bootstrap": boot,
+                "baseline_portfolio": base_portfolio_by_split[sp],
+                "experimental_portfolio": c_port,
+                "launch_gates": gates,
+            }
+
+    # P2 Rolling time-series validation across eval_days (strictly isolated by max actual hold days)
+    rolling_results: list[dict[str, Any]] = []
+    if rolling_windows >= 2 and len(eval_days) >= rolling_windows * 10:
+        win_len = len(eval_days) // rolling_windows
+        for wi in range(rolling_windows):
+            w_start = wi * win_len
+            w_end = (wi + 1) * win_len if wi < rolling_windows - 1 else len(eval_days)
+            w_days = eval_days[w_start:w_end]
+            w_end_date = w_days[-1]
+            w_day_set = set(w_days)
+            w_payloads = [dp for dp in daily_payloads if dp["trade_date"] in w_day_set]
+            w_base: list[dict[str, Any]] = []
+            w_exp_map: dict[str, list[dict[str, Any]]] = {
+                "only_a_displayed": [],
+                "filter_b_rr_1x": [],
+                "filter_rr_1x_orig_order": [],
+                "baseline_invalidation_stop": [],
+                "filter_b_rr_1x_b_stop": [],
+            }
+            for dp in w_payloads:
+                d = dp["trade_date"]
+                pit_ok = dp["pit_industry_available"]
+                all_hits = dp["all_hits"]
+                base_items = dp["baseline_items"]
+                w_base.extend(
+                    _simulate_item_list(
+                        base_items,
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode="fixed",
+                        max_window_end_date=w_end_date,
+                    )
+                )
+                w_exp_map["only_a_displayed"].extend(
+                    _simulate_item_list(
+                        build_experimental_watch_selection(all_hits, base_items, mode="only_a_displayed")["items"],
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode="fixed",
+                        max_window_end_date=w_end_date,
+                    )
+                )
+                fb_items = build_experimental_watch_selection(
+                    all_hits, base_items, mode="filter_b_rr_1x", min_space_risk_ratio=min_space_risk_ratio
+                )["items"]
+                w_exp_map["filter_b_rr_1x"].extend(
+                    _simulate_item_list(
+                        fb_items,
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode="fixed",
+                        max_window_end_date=w_end_date,
+                    )
+                )
+                fr_items = build_experimental_watch_selection(
+                    all_hits, base_items, mode="filter_rr_1x_orig_order", min_space_risk_ratio=min_space_risk_ratio
+                )["items"]
+                w_exp_map["filter_rr_1x_orig_order"].extend(
+                    _simulate_item_list(
+                        fr_items,
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode="fixed",
+                        max_window_end_date=w_end_date,
+                    )
+                )
+                w_exp_map["baseline_invalidation_stop"].extend(
+                    _simulate_item_list(
+                        base_items,
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode="invalidation_stop",
+                        max_window_end_date=w_end_date,
+                    )
+                )
+                w_exp_map["filter_b_rr_1x_b_stop"].extend(
+                    _simulate_item_list(
+                        fb_items,
+                        signal_date=d,
+                        split_name=f"roll_{wi + 1}",
+                        pit_ind_avail=pit_ok,
+                        hold_days=5,
+                        exit_mode_by_pattern={"A": "fixed", "B": "invalidation_stop"},
+                        max_window_end_date=w_end_date,
+                    )
+                )
+            rolling_results.append(
+                {
+                    "window": wi + 1,
+                    "date_range": [w_days[0].isoformat(), w_days[-1].isoformat()],
+                    "n_days": len(w_days),
+                    "baseline_top20": compute_payoff_metrics(w_base, cost_bps=primary_cost_bps, total_eval_days=len(w_days)),
+                    "variants": {
+                        k: compute_payoff_metrics(v, cost_bps=primary_cost_bps, total_eval_days=len(w_days))
+                        for k, v in w_exp_map.items()
+                    },
+                }
+            )
+
+    return {
+        "status": "completed",
+        "data_cutoff_date": all_days[-1].isoformat() if all_days else None,
+        "config_version": VP_WATCH_CONFIG_VERSION,
+        "params": {
+            "source": source,
+            "tuning_ratio": tuning_ratio,
+            "primary_cost_bps": primary_cost_bps,
+            "cost_bps_grid": [float(x) for x in cost_bps_grid],
+            "min_space_risk_ratio": min_space_risk_ratio,
+            "n_bootstrap": n_bootstrap,
+            "bootstrap_seed": bootstrap_seed,
+            "rolling_windows": rolling_windows,
+        },
+        "date_range": [eval_days[0].isoformat(), eval_days[-1].isoformat()] if eval_days else [],
+        "tuning_range": [tuning_days[0].isoformat(), tuning_days[-1].isoformat()] if tuning_days else [],
+        "holdout_range": [holdout_days[0].isoformat(), holdout_days[-1].isoformat()] if holdout_days else [],
+        "diagnostics": {
+            "rerank_set_changed_days": rerank_set_changed_days,
+            "rerank_order_changed_days": rerank_order_changed_days,
+            "baseline_lt20_days": lt20_days_count,
+            "exit_impact": exit_impact,
+        },
+        "variants": variants_summary,
+        "p0_stratified": p0_stratified,
+        "p2_comparisons": p2_comparisons,
+        "rolling_validation": rolling_results,
+    }
+

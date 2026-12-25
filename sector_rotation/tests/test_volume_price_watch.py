@@ -16,13 +16,25 @@ from sector_rotation.services.intraday_selection import IntradayMarketSnapshot
 from sector_rotation.services.rotation_report import render_report
 from sector_rotation.services.stock_chart import build_stock_chart_bundle
 from sector_rotation.services.stock_selector import StockDailyBar
+from sector_rotation.services.volume_price_payoff import (
+    build_experimental_watch_selection,
+    compute_payoff_metrics,
+    compute_space_risk_metrics,
+    evaluate_intraday_close_retention,
+    paired_block_bootstrap,
+    simulate_equal_budget_portfolio,
+    simulate_trade,
+)
 from sector_rotation.services.volume_price_watch import (
+    VP_WATCH_BASELINE_VERSION,
+    VP_WATCH_EXPERIMENTAL_VERSION,
     VolumePriceWatchConfig,
     build_volume_price_watch,
     detect_volume_unit,
     evaluate_path_a,
     evaluate_path_b,
     merge_intraday_bars_for_watch,
+    replay_volume_price_watch_duckdb,
     resolve_volume_price_watch,
 )
 from sector_rotation.storage.repository import SectorRepository
@@ -727,18 +739,24 @@ def test_runner_close_intraday_consistency_cache_refresh_failure_resilience_and_
     assert res_close["action"] == "generated"
     meta_after = json.loads(metadata.read_text(encoding="utf-8"))
     assert meta_after["schema_version"] == rotation_runner.REPORT_CACHE_SCHEMA_VERSION
-    assert meta_after["schema_version"] == 2
+    assert meta_after["schema_version"] == 3
 
-    # Check selection.json has volume_price_watch and HTML ranks match JSON 100%
+    # Check selection.json has volume_price_watch + side-by-side experiment, default active_version is baseline_v1,
+    # and HTML ranks (main + collapsible experimental table) match JSON 100%
     sel_json = json.loads(Path(meta_after["selection_path"]).read_text(encoding="utf-8"))
     vp_close = sel_json["volume_price_watch"]
     assert vp_close["status"] == "ready"
+    assert vp_close["active_version"] == VP_WATCH_BASELINE_VERSION
+    assert isinstance(vp_close.get("experiment"), dict)
+    assert vp_close["experiment"]["version"] == VP_WATCH_EXPERIMENTAL_VERSION
     assert len(vp_close["items"]) > 0
     html_close = output.read_text(encoding="utf-8")
     assert html_close.index('id="dual-sector-selection"') < html_close.index('id="volume-price-watch"') < html_close.index("<footer>")
     html_rows = _extract_html_watch_rows(html_close)
     json_rows = [(int(it["rank"]), str(it["stock_code"])) for it in vp_close["items"]]
     assert html_rows == json_rows
+    assert 'id="vp-exp-details"' in html_close
+    assert "空间风险比" in html_close and "历史统计盈亏比" in html_close
     # Stock chart drawer is injected and links to watch buttons even without sector_capital
     assert 'id="stock-chart-drawer"' in html_close
     assert 'class="vp-stock-btn"' in html_close
@@ -869,6 +887,13 @@ def test_runner_close_intraday_consistency_cache_refresh_failure_resilience_and_
         (int(it["rank"]), str(it["stock_code"])) for it in vp_intra["items"]
     ]
     assert "盘中预估" in html_intra
+    # Verify intraday fixed-time snapshot saved as standalone JSON and experimental HTML rows match JSON
+    snap_path = vp_intra.get("intraday_snapshot_path")
+    assert snap_path and Path(snap_path).is_file()
+    snap_data = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+    assert snap_data["baseline_codes"] == [str(it["stock_code"]) for it in vp_intra["items"]]
+    exp_html_codes = re.findall(r'<tr class="vp-exp-row" data-stock-code="([^"]+)"', html_intra)
+    assert exp_html_codes == [str(r["stock_code"]) for r in vp_intra["experiment"]["comparison_rows"]]
 
     # Verify ZERO writes to stock_daily during intraday!
     repo_after = SectorRepository(db_path, read_only=True)
@@ -925,3 +950,378 @@ def test_stock_chart_drawer_opens_from_watch_table_without_sector_capital(tmp_pa
     assert 'id="stock-chart-drawer"' in html
     assert 'data-stock-code="000501"' in html
     assert html.index('id="dual-sector-selection"') < html.index('id="volume-price-watch"') < html.index("<footer>")
+
+
+# ---------------------------------------------------------------------------
+# P0 / P1 / P2 Payoff Improvement Tests
+# ---------------------------------------------------------------------------
+
+
+def test_payoff_metrics_all_win_all_loss_flat_and_cost_sign_flip():
+    def _tr(td: str, code: str, gross: float) -> dict:
+        return {
+            "trade_date": td,
+            "stock_code": code,
+            "entry_status": "filled",
+            "is_open_at_end": False,
+            "gross_return": gross,
+            "net_returns": {
+                "0bps": round(gross, 6),
+                "20bps": round(gross - 0.002, 6),
+                "40bps": round(gross - 0.004, 6),
+            },
+            "mfe": max(gross, 0.01),
+            "mae": min(gross, -0.005),
+        }
+
+    # 1. All wins -> payoff_ratio & profit_factor MUST be None (NA)
+    all_win = compute_payoff_metrics([_tr("2026-08-01", "000001", 0.05), _tr("2026-08-02", "000002", 0.03)], cost_bps=0)
+    assert all_win["win_count"] == 2
+    assert all_win["loss_count"] == 0
+    assert all_win["payoff_ratio"] is None
+    assert all_win["profit_factor"] is None
+    assert all_win["net_expectancy"] == pytest.approx(0.04)
+
+    # 2. All losses -> payoff_ratio & profit_factor MUST be None (NA)
+    all_loss = compute_payoff_metrics([_tr("2026-08-01", "000001", -0.04), _tr("2026-08-02", "000002", -0.02)], cost_bps=0)
+    assert all_loss["win_count"] == 0
+    assert all_loss["loss_count"] == 2
+    assert all_loss["payoff_ratio"] is None
+    assert all_loss["profit_factor"] is None
+    assert all_loss["net_expectancy"] == pytest.approx(-0.03)
+
+    # 3. Flat / exact zero return -> enters sample_count & net_expectancy ONLY, NOT avg_win or avg_loss
+    with_flat = compute_payoff_metrics(
+        [
+            _tr("2026-08-01", "000001", 0.06),
+            _tr("2026-08-02", "000002", 0.0),
+            _tr("2026-08-03", "000003", -0.03),
+        ],
+        cost_bps=0,
+    )
+    assert with_flat["sample_count"] == 3
+    assert with_flat["win_count"] == 1
+    assert with_flat["loss_count"] == 1
+    assert with_flat["flat_count"] == 1
+    assert with_flat["avg_win"] == pytest.approx(0.06)
+    assert with_flat["avg_loss"] == pytest.approx(-0.03)
+    assert with_flat["payoff_ratio"] == pytest.approx(2.0)
+    assert with_flat["net_expectancy"] == pytest.approx(0.01)  # (0.06 + 0 - 0.03) / 3
+
+    # 4. Transaction cost flips win to loss (+0.10% gross -> +0.10% win at 0 bps, -0.10% loss at 20 bps)
+    trades_flip = [
+        _tr("2026-08-01", "000001", 0.04),
+        _tr("2026-08-02", "000002", 0.001),  # +10 bps gross
+        _tr("2026-08-03", "000003", -0.02),
+    ]
+    m0 = compute_payoff_metrics(trades_flip, cost_bps=0)
+    m20 = compute_payoff_metrics(trades_flip, cost_bps=20)
+    assert m0["win_count"] == 2 and m0["loss_count"] == 1
+    assert m20["win_count"] == 1 and m20["loss_count"] == 2
+    assert m20["avg_win"] == pytest.approx(0.038)
+    assert m20["avg_loss"] == pytest.approx((-0.001 + -0.022) / 2.0)
+
+
+def test_execution_model_untradable_delayed_exit_open_at_end_stop_and_cross_boundary():
+    days = _make_calendar(15, start=date(2026, 8, 3))
+    day_to_idx = {d: i for i, d in enumerate(days)}
+    t_day = days[1]  # idx 1; entry T+1 = idx 2; scheduled T+5 = idx 6
+
+    def _mk(code: str, idx: int, o: float, h: float, l: float, c: float, pre: float, susp: bool = False) -> StockDailyBar:
+        return _bar(code, days[idx], o=o, h=h, l=l, c=c, pre=pre, vol_shares=0.0 if susp else 1_000_000.0, is_suspended=susp)
+
+    lookup: dict[tuple[str, date], StockDailyBar] = {}
+
+    # Case A: Open locked at limit-up on T+1 (+10% on main board) -> conservatively skipped
+    lookup[("000001", days[1])] = _mk("000001", 1, 10.0, 10.1, 9.9, 10.0, 10.0)
+    lookup[("000001", days[2])] = _mk("000001", 2, 11.0, 11.0, 10.8, 11.0, 10.0)
+    sim_lu = simulate_trade(code="000001", signal_date=t_day, all_days=days, day_to_idx=day_to_idx, bar_lookup=lookup)
+    assert sim_lu["entry_status"] == "skipped_limit_up"
+
+    # Case B: Suspended on T+1 -> conservatively skipped
+    lookup[("000002", days[1])] = _mk("000002", 1, 10.0, 10.1, 9.9, 10.0, 10.0)
+    lookup[("000002", days[2])] = _mk("000002", 2, 10.0, 10.0, 10.0, 10.0, 10.0, susp=True)
+    sim_susp = simulate_trade(code="000002", signal_date=t_day, all_days=days, day_to_idx=day_to_idx, bar_lookup=lookup)
+    assert sim_susp["entry_status"] == "skipped_suspended"
+
+    # Case C: Limit-down at T+5 close -> defers to T+6 open; if T+6 open ALSO limit-down -> defers to T+7 open!
+    lookup[("000003", days[1])] = _mk("000003", 1, 10.0, 10.1, 9.9, 10.0, 10.0)
+    lookup[("000003", days[2])] = _mk("000003", 2, 10.0, 10.2, 9.9, 10.0, 10.0)  # T+1 entry=10.0
+    lookup[("000003", days[3])] = _mk("000003", 3, 10.0, 10.1, 9.8, 10.0, 10.0)
+    lookup[("000003", days[4])] = _mk("000003", 4, 10.0, 10.1, 9.8, 10.0, 10.0)
+    lookup[("000003", days[5])] = _mk("000003", 5, 10.0, 10.1, 9.8, 10.0, 10.0)
+    lookup[("000003", days[6])] = _mk("000003", 6, 9.5, 9.6, 9.0, 9.0, 10.0)  # T+5 close limit-down (9.0 = 10 * 0.9)
+    lookup[("000003", days[7])] = _mk("000003", 7, 8.1, 8.2, 8.1, 8.1, 9.0)  # T+6 open limit-down (8.1 = 9 * 0.9)
+    lookup[("000003", days[8])] = _mk("000003", 8, 7.8, 8.0, 7.7, 7.9, 8.1)  # T+7 open sellable (7.8 > 7.29)
+    sim_delay = simulate_trade(code="000003", signal_date=t_day, all_days=days, day_to_idx=day_to_idx, bar_lookup=lookup)
+    assert sim_delay["entry_status"] == "filled"
+    assert sim_delay["exit_date"] == days[8].isoformat()
+    assert sim_delay["exit_price_eff"] == pytest.approx(7.8)
+    assert sim_delay["exit_reason"] == "delayed_limit_down"
+    assert sim_delay["delayed_exit_days"] == 2
+    assert sim_delay["gross_return"] == pytest.approx(7.8 / 10.0 - 1.0)
+
+    # Case D: Delayed exit runs past max_window_end_date -> cross_boundary_excluded!
+    sim_cross = simulate_trade(
+        code="000003",
+        signal_date=t_day,
+        all_days=days,
+        day_to_idx=day_to_idx,
+        bar_lookup=lookup,
+        max_window_end_date=days[7],
+    )
+    assert sim_cross["cross_boundary_excluded"] is True
+    assert sim_cross["entry_status"] == "cross_boundary_excluded"
+
+    # Case E: Delayed exit never becomes sellable before data ends -> open_at_end with unrealized_return
+    short_days = days[:8]  # ends on days[7] where open is still limit-down
+    sim_open = simulate_trade(
+        code="000003",
+        signal_date=t_day,
+        all_days=short_days,
+        day_to_idx={d: i for i, d in enumerate(short_days)},
+        bar_lookup=lookup,
+    )
+    assert sim_open["entry_status"] == "filled"
+    assert sim_open["is_open_at_end"] is True
+    assert sim_open["exit_reason"] == "open_at_end"
+    assert sim_open["unrealized_return"] == pytest.approx(8.1 / 10.0 - 1.0)
+
+    # Case F: Invalidation stop triggered on T+1 close -> earliest exit is T+2 open (actual gap price)
+    lookup[("000004", days[1])] = _mk("000004", 1, 10.0, 10.2, 9.8, 10.0, 10.0)
+    lookup[("000004", days[2])] = _mk("000004", 2, 10.0, 10.1, 9.6, 9.7, 10.0)  # T+1 close 9.7 < inv 9.8
+    lookup[("000004", days[3])] = _mk("000004", 3, 9.5, 9.9, 9.4, 9.8, 9.7)  # T+2 open 9.5 (gap down)
+    for k in range(4, 8):
+        lookup[("000004", days[k])] = _mk("000004", k, 9.8, 10.5, 9.8, 10.4, 9.8)
+    sim_stop = simulate_trade(
+        code="000004",
+        signal_date=t_day,
+        all_days=days,
+        day_to_idx=day_to_idx,
+        bar_lookup=lookup,
+        exit_mode="invalidation_stop",
+        invalidation=9.8,
+    )
+    assert sim_stop["entry_status"] == "filled"
+    assert sim_stop["exit_date"] == days[3].isoformat()
+    assert sim_stop["exit_price_eff"] == pytest.approx(9.5)
+    assert sim_stop["exit_reason"] == "invalidation_stop"
+    assert sim_stop["hold_days_actual"] == 2  # T+2 earliest exit!
+
+    # Case G: Next-day gap filter skips open <= invalidation and records opportunity cost
+    lookup[("000005", days[1])] = _mk("000005", 1, 10.0, 10.2, 9.8, 10.0, 10.0)
+    lookup[("000005", days[2])] = _mk("000005", 2, 9.7, 10.2, 9.6, 10.1, 10.0)  # gap below inv 9.8
+    for k in range(3, 8):
+        lookup[("000005", days[k])] = _mk("000005", k, 10.1, 10.6, 10.0, 10.5, 10.1)
+    sim_gap = simulate_trade(
+        code="000005",
+        signal_date=t_day,
+        all_days=days,
+        day_to_idx=day_to_idx,
+        bar_lookup=lookup,
+        resistance=10.8,
+        invalidation=9.8,
+        atr14=0.3,
+        space_risk_status="valid",
+        gap_filter=True,
+        min_gap_rr=1.0,
+    )
+    assert sim_gap["entry_status"] == "skipped_gap_invalidation"
+    assert sim_gap["gap_opportunity_cost_gross"] == pytest.approx(10.5 / 9.7 - 1.0, abs=1e-6)
+
+    # Case H: Dual hit deduplication & primary_pattern attribution in build_experimental_watch_selection
+    dual_hits = [
+        {"stock_code": "000888", "stock_name": "双命中", "pattern_key": "A+B", "pattern_label": "放量小涨+缩量回调",
+         "primary_pattern": "A", "hit_patterns": ["A", "B"], "score": 82.0, "rank": 1,
+         "ref_close": 10.0, "resistance": 10.5, "invalidation": 9.8, "atr14": 0.3,
+         "space_risk_ratio": 2.5, "space_risk_status": "valid"},
+        {"stock_code": "600999", "stock_name": "低空间B", "pattern_key": "B", "pattern_label": "缩量回调",
+         "primary_pattern": "B", "hit_patterns": ["B"], "score": 78.0, "rank": 2,
+         "ref_close": 10.0, "resistance": 10.1, "invalidation": 9.6, "atr14": 0.3,
+         "space_risk_ratio": 0.25, "space_risk_status": "valid"},
+    ]
+    exp_sel = build_experimental_watch_selection(dual_hits, dual_hits, mode="filter_b_rr_1x", min_space_risk_ratio=1.0)
+    assert [it["stock_code"] for it in exp_sel["items"]] == ["000888"]
+    assert exp_sel["summary"]["dropped_low_rr_count"] == 1
+    assert exp_sel["orig_rank_map"] == {"000888": 1, "600999": 2}
+    assert exp_sel["exp_rank_map"] == {"000888": 1}
+
+
+def test_future_data_perturbation_cannot_change_day_t_board_or_space_risk():
+    days = _make_calendar(80)
+    as_of = days[-6]  # T has 5 future trading days after it
+
+    universe_orig: dict[str, list[StockDailyBar]] = {}
+    universe_perturbed: dict[str, list[StockDailyBar]] = {}
+    for i in range(10):
+        code = f"000{600 + i:03d}"
+        # Build series up to T, then append 5 future days
+        prefix = _make_path_a_series(
+            code,
+            days[:-5],
+            bg_amp=0.06 + (i % 3) * 0.015,
+            today_pct=0.02,
+            today_vol_ratio=2.0 + (i % 3) * 0.2,
+            today_close_pos=0.90,
+            base_vol=1_200_000.0 + i * 30_000.0,
+        )
+        last_c = prefix[-1].close
+        fut_normal = [
+            _bar(code, d, o=last_c, h=last_c * 1.02, l=last_c * 0.99, c=last_c * 1.01, pre=last_c)
+            for d in days[-5:]
+        ]
+        fut_wild = [
+            _bar(code, d, o=last_c * 1.5, h=last_c * 1.8, l=last_c * 0.4, c=last_c * 0.5, pre=last_c, vol_shares=9_999_999.0)
+            for d in days[-5:]
+        ]
+        universe_orig[code] = prefix + fut_normal
+        universe_perturbed[code] = prefix + fut_wild
+
+    watch_orig = build_volume_price_watch(
+        universe_orig, days, as_of=as_of, include_experiment=True, experiment_mode="filter_b_rr_1x"
+    )
+    watch_pert = build_volume_price_watch(
+        universe_perturbed, days, as_of=as_of, include_experiment=True, experiment_mode="filter_b_rr_1x"
+    )
+    assert watch_orig["items"] == watch_pert["items"]
+    assert watch_orig["experiment"] == watch_pert["experiment"]
+    assert watch_orig["summary"] == watch_pert["summary"]
+
+
+def test_disabling_experiment_preserves_original_board_and_config_switch_rollback():
+    days = _make_calendar(75)
+    as_of = days[-1]
+    universe: dict[str, list[StockDailyBar]] = {}
+    for i in range(8):
+        code = f"000{700 + i:03d}"
+        universe[code] = _make_path_a_series(code, days, bg_amp=0.06, today_pct=0.02, today_vol_ratio=2.1)
+    for i in range(6):
+        code = f"600{700 + i:03d}"
+        # Make shallow-space B stock (small retracement so space to peak_close is small)
+        universe[code] = _make_path_b_series(
+            code,
+            days,
+            surge_return=0.12,
+            pullback_days=2,
+            retracement=0.05 if i < 3 else 0.35,
+            pullback_vol_ratio=0.50,
+        )
+
+    # Disabled experiment -> NO experiment key, exact baseline items
+    off = build_volume_price_watch(universe, days, as_of=as_of, include_experiment=False)
+    # Enabled shadow mode (default active_version="baseline_v1") -> items identical to off!
+    shadow = build_volume_price_watch(
+        universe,
+        days,
+        as_of=as_of,
+        include_experiment=True,
+        active_version=VP_WATCH_BASELINE_VERSION,
+        experiment_mode="filter_b_rr_1x",
+    )
+    assert "experiment" not in off
+    assert "experiment" in shadow
+    assert shadow["items"] == off["items"]
+    assert shadow["summary"] == off["summary"]
+
+    # Active version switched to experimental -> serves experimental items, preserves baseline_items for rollback
+    promoted = build_volume_price_watch(
+        universe,
+        days,
+        as_of=as_of,
+        include_experiment=True,
+        active_version=VP_WATCH_EXPERIMENTAL_VERSION,
+        experiment_mode="filter_b_rr_1x",
+    )
+    assert promoted["active_version"] == VP_WATCH_EXPERIMENTAL_VERSION
+    assert promoted["items"] == promoted["experiment"]["items"]
+    assert promoted["baseline_items"] == off["items"]
+
+    # Space-risk special case: broken_resistance kept separate with original ordering
+    sr_broken = compute_space_risk_metrics(ref_close=10.5, resistance=10.2, invalidation=9.9, atr14=0.3)
+    assert sr_broken["space_risk_status"] == "broken_resistance"
+    assert sr_broken["space_risk_ratio"] is None
+
+    # Disabling experiment omits collapsible HTML section completely
+    rankings = {t: {d: [{"sector_id": f"{t}1", "sector_name": f"{t}板块", "pct_change": 1.0}] for d in days[-5:]} for t in ("GN", "HY")}
+    coverage = {t: {d: (1, 1) for d in days[-5:]} for t in ("GN", "HY")}
+    html_off = render_report(
+        days[-5:],
+        rankings,
+        coverage,
+        generated_at=datetime(as_of.year, as_of.month, as_of.day, 16, 0, tzinfo=SHANGHAI),
+        source_note="unit-test",
+        report_status="close",
+        selection={
+            "schema_version": 1,
+            "report_status": "close",
+            "trade_date": as_of.isoformat(),
+            "candidate_stocks": [],
+            "clusters": [],
+            "summary": {},
+            "volume_price_watch": off,
+        },
+    )
+    assert 'id="vp-exp-details"' not in html_off
+
+
+def test_paired_bootstrap_portfolio_mdd_intraday_retention_and_replay_trade_details(tmp_path):
+    days = _make_calendar(75, start=date(2026, 6, 1))
+    # 1. Paired block bootstrap deterministic & detects clear positive lift
+    ordered_dates = [d.isoformat() for d in days[:20]]
+    base_trades = [
+        {"trade_date": d, "stock_code": f"00000{i%3}", "entry_status": "filled", "is_open_at_end": False,
+         "gross_return": 0.02 if i % 2 == 0 else -0.04, "net_returns": {"20bps": 0.018 if i % 2 == 0 else -0.042}}
+        for i, d in enumerate(ordered_dates)
+    ]
+    exp_trades = [
+        {"trade_date": d, "stock_code": f"00000{i%3}", "entry_status": "filled", "is_open_at_end": False,
+         "gross_return": 0.06 if i % 2 == 0 else -0.02, "net_returns": {"20bps": 0.058 if i % 2 == 0 else -0.022}}
+        for i, d in enumerate(ordered_dates)
+    ]
+    boot = paired_block_bootstrap(ordered_dates, base_trades, exp_trades, cost_bps=20.0, block_size=5, n_resamples=500, seed=7)
+    assert boot["delta_payoff_ratio"] > 0
+    assert boot["delta_net_expectancy"] > 0
+    assert boot["both_lower_bounds_positive"] is True
+
+    # 2. Equal-budget portfolio skips duplicate holding of same stock
+    lookup = {
+        ("000001", d): _bar("000001", d, o=10.0, h=10.5, l=9.8, c=10.2, pre=10.0)
+        for d in days[:15]
+    }
+    dup_trades = [
+        {"stock_code": "000001", "rank": 1, "entry_status": "filled", "entry_date": days[1].isoformat(),
+         "exit_date": days[5].isoformat(), "entry_price_eff": 10.0, "exit_price_eff": 10.5, "exit_reason": "fixed_t5"},
+        {"stock_code": "000001", "rank": 1, "entry_status": "filled", "entry_date": days[2].isoformat(),
+         "exit_date": days[6].isoformat(), "entry_price_eff": 10.0, "exit_price_eff": 10.5, "exit_reason": "fixed_t5"},
+    ]
+    port = simulate_equal_budget_portfolio(days[:15], dup_trades, lookup, cost_bps=20.0, budget_tranches=5)
+    assert port["executed_trades"] == 1
+    assert port["skipped_duplicate_holding"] == 1
+    assert port["max_drawdown"] <= 0.0
+
+    # 3. Intraday-to-close retention tracker
+    ret = evaluate_intraday_close_retention(
+        [{"trade_date": "2026-12-25", "slot_label": "1400", "baseline_codes": ["000001", "000002", "000003"]}],
+        {"2026-12-25": ["000001", "000003", "600000"]},
+    )
+    assert ret["overall_retention_ratio"] == pytest.approx(2.0 / 3.0, abs=1e-4)
+
+    # 4. DuckDB replay preserves legacy gross output AND adds deduplicated trade details & metadata
+    stock_series = {
+        f"000{800 + i:03d}": _make_path_a_series(
+            f"000{800 + i:03d}", days, bg_amp=0.06, today_pct=0.02, today_vol_ratio=2.1, base_vol=1_100_000.0 + i * 10_000.0
+        )
+        for i in range(60)
+    }
+    db_path = tmp_path / "replay_test.duckdb"
+    _seed_runner_db(db_path, days, stock_series)
+    rep = replay_volume_price_watch_duckdb(db_path, include_trade_details=True)
+    assert rep["status"] == "completed"
+    assert rep["data_cutoff_date"] == days[-1].isoformat()
+    assert rep["config_version"]
+    assert "outcomes" in rep
+    assert "payoff_summary" in rep
+    assert "trade_details" in rep
+    keys = [(t["trade_date"], t["stock_code"]) for t in rep["trade_details"]]
+    assert len(keys) == len(set(keys))
+

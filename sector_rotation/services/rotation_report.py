@@ -1168,6 +1168,83 @@ def _render_volume_price_watch_section(
             f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>'
         )
 
+    exp_details_html = ""
+    exp_payload = watch.get("experiment")
+    if status != "unavailable" and isinstance(exp_payload, Mapping):
+        exp_ver = str(exp_payload.get("version") or "payoff_exp_v1")
+        exp_rule = str(exp_payload.get("rule_summary") or "")
+        exp_sum = exp_payload.get("summary") or {}
+        exp_cnt = int(exp_sum.get("experimental_count") or len(exp_payload.get("items") or []))
+        active_ver = str(watch.get("active_version") or "baseline_v1")
+        comp_rows = list(exp_payload.get("comparison_rows") or [])
+        status_labels = {
+            "valid": "正常",
+            "broken_resistance": "已破压力位(原序)",
+            "invalid_price": "价格异常(原序)",
+            "insufficient_window": "窗口不足(原序)",
+        }
+        exp_trs: list[str] = []
+        for crow in comp_rows:
+            c_code = str(crow.get("stock_code") or "")
+            c_name = str(crow.get("stock_name") or c_code)
+            c_pat = str(crow.get("pattern_label") or crow.get("pattern_key") or "—")
+            c_score = crow.get("score")
+            c_score_txt = f"{float(c_score):.1f}" if c_score is not None else "—"
+            o_rank = crow.get("orig_rank")
+            e_rank = crow.get("exp_rank")
+            o_rank_txt = str(int(o_rank)) if o_rank is not None else "—"
+            e_rank_txt = str(int(e_rank)) if e_rank is not None else "剔除"
+            ref_c = crow.get("ref_close")
+            res_p = crow.get("resistance")
+            inv_p = crow.get("invalidation")
+            srr = crow.get("space_risk_ratio")
+            sr_st = str(crow.get("space_risk_status") or "")
+            ref_txt = f"{float(ref_c):.2f}" if ref_c is not None else "—"
+            res_txt = f"{float(res_p):.2f}" if res_p is not None else "—"
+            inv_txt = f"{float(inv_p):.2f}" if inv_p is not None else "—"
+            srr_txt = f"{float(srr):.2f}x" if srr is not None else "—"
+            st_txt = status_labels.get(sr_st, sr_st or "—")
+            exp_trs.append(
+                f'<tr class="vp-exp-row" data-stock-code="{escape(c_code)}" '
+                f'data-orig-rank="{escape("" if o_rank is None else str(int(o_rank)))}" '
+                f'data-exp-rank="{escape("" if e_rank is None else str(int(e_rank)))}">'
+                f'<td class="left"><b>{escape(c_name)}</b> <small class="sub">{escape(c_code)}</small></td>'
+                f"<td>{escape(c_pat)}</td>"
+                f"<td>{escape(c_score_txt)}</td>"
+                f"<td>{escape(o_rank_txt)}</td>"
+                f"<td><b>{escape(e_rank_txt)}</b></td>"
+                f"<td>{escape(ref_txt)}</td>"
+                f"<td>{escape(res_txt)}</td>"
+                f"<td>{escape(inv_txt)}</td>"
+                f"<td><b>{escape(srr_txt)}</b></td>"
+                f"<td>{escape(st_txt)}</td>"
+                "</tr>"
+            )
+        exp_table = (
+            '<div class="table-wrap"><table class="hs-table vp-exp-table" id="vp-exp-table">'
+            "<thead><tr>"
+            "<th>股票</th><th>形态</th><th>原分</th><th>原排名</th><th>实验排名</th>"
+            "<th>参考价(T收)</th><th>压力位</th><th>失效位</th><th>空间风险比</th><th>状态</th>"
+            f'</tr></thead><tbody>{"".join(exp_trs)}</tbody></table></div>'
+            if exp_trs
+            else '<p class="empty-note">当前无原榜或实验榜对照标的。</p>'
+        )
+        active_note = (
+            "当前主表默认展示原榜（baseline_v1）"
+            if active_ver == "baseline_v1"
+            else f"当前主表已切换为 {active_ver}（可随时通过配置回退 baseline_v1）"
+        )
+        exp_details_html = (
+            f'<details class="hs-details vp-exp-details" id="vp-exp-details">'
+            f'<summary>盈亏比改进实验对照（{escape(exp_ver)} · {escape(exp_rule)} · 实验入榜 {exp_cnt} 只 · {escape(active_note)}）</summary>'
+            '<p class="research-note">'
+            "口径区分：下表“空间风险比”=(压力位−T收盘)/max(T收盘−失效位, 0.5×ATR14)，属仅用 T 日及以前数据的单笔几何空间指标，"
+            "与回放评估中的“历史统计盈亏比”（历史正收益均值/负收益均值绝对值）严格区分。"
+            "</p>"
+            f"{exp_table}"
+            "</details>"
+        )
+
     note_txt = str(watch.get("note") or "以下参数为首轮回放假设，优先分仅用于排序，未经收益验证。")
     return (
         '<section class="hotspots-block" id="volume-price-watch">'
@@ -1176,6 +1253,7 @@ def _render_volume_price_watch_section(
         f'{"".join(banners)}'
         f"{summary_html}"
         f"{body_html}"
+        f"{exp_details_html}"
         f'<p class="research-note">{escape(note_txt)}'
         + (" · 点击表格中任意股票可展开日K线与均线图。" if has_stock_charts and items else "")
         + "</p></section>"

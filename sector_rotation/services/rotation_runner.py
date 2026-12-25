@@ -26,7 +26,7 @@ from .data_validation import (
 )
 
 
-REPORT_CACHE_SCHEMA_VERSION = 2
+REPORT_CACHE_SCHEMA_VERSION = 3
 CACHE_TTL = timedelta(minutes=5)
 OPEN_TIME = time(9, 30)
 CLOSE_TIME = time(15)
@@ -1165,6 +1165,10 @@ def _build_volume_price_watch(
             intraday_quotes=intraday_quotes,
             quote_time=quote_time,
             close_baseline_watch=close_baseline_watch,
+            include_experiment=bool(getattr(config, "vp_watch_experiment_enabled", True)),
+            active_version=str(getattr(config, "vp_watch_active_version", "baseline_v1") or "baseline_v1"),
+            experiment_mode=str(getattr(config, "vp_watch_experiment_mode", "filter_b_rr_1x") or "filter_b_rr_1x"),
+            experiment_min_rr=float(getattr(config, "vp_watch_experiment_min_rr", 1.0)),
         )
     except Exception as exc:
         return make_unavailable_watch_payload(
@@ -1213,6 +1217,13 @@ def _build_stock_charts(
                     c = str(item.get("stock_code") or item.get("code") or "").strip()
                     if c:
                         codes.add(c)
+            vp_exp = vp_watch.get("experiment")
+            if isinstance(vp_exp, dict):
+                for item in vp_exp.get("items") or ():
+                    if isinstance(item, dict):
+                        c = str(item.get("stock_code") or item.get("code") or "").strip()
+                        if c:
+                            codes.add(c)
     if not codes:
         return None
 
@@ -1961,6 +1972,21 @@ def run(
                     known_at=finished_at,
                 )
             selection["volume_price_watch"] = volume_price_watch
+            if (
+                decision.report_status == "intraday"
+                and isinstance(volume_price_watch, dict)
+                and volume_price_watch.get("is_intraday_estimate")
+            ):
+                try:
+                    from .volume_price_payoff import save_intraday_watch_snapshot
+
+                    snap_dir_cfg = str(getattr(cfg, "vp_watch_snapshot_dir", "") or "").strip()
+                    snap_dir = Path(snap_dir_cfg) if snap_dir_cfg else (data_root / "vp_watch_snapshots")
+                    saved_snap = save_intraday_watch_snapshot(volume_price_watch, snap_dir)
+                    if saved_snap is not None:
+                        volume_price_watch["intraday_snapshot_path"] = str(saved_snap)
+                except Exception:
+                    pass
 
         has_watch_items = bool(
             isinstance(volume_price_watch, dict) and (volume_price_watch.get("items") or [])
@@ -2106,9 +2132,11 @@ def run(
             metadata["sector_capital_summary"] = sector_capital_summary
         if volume_price_watch is not None:
             vp_sum = volume_price_watch.get("summary") or {}
-            metadata["volume_price_watch_summary"] = {
+            vp_exp = volume_price_watch.get("experiment") if isinstance(volume_price_watch.get("experiment"), dict) else None
+            vp_meta: dict[str, Any] = {
                 "status": volume_price_watch.get("status"),
                 "display_date": volume_price_watch.get("display_date"),
+                "active_version": volume_price_watch.get("active_version", "baseline_v1"),
                 "is_intraday_estimate": bool(volume_price_watch.get("is_intraday_estimate")),
                 "hit_a_count": int(vp_sum.get("hit_a_count") or 0),
                 "hit_b_count": int(vp_sum.get("hit_b_count") or 0),
@@ -2117,6 +2145,13 @@ def run(
                 "passed_threshold_count": int(vp_sum.get("passed_threshold_count") or 0),
                 "displayed_count": int(vp_sum.get("displayed_count") or 0),
             }
+            if vp_exp is not None:
+                vp_meta["experiment_version"] = vp_exp.get("version")
+                vp_meta["experiment_mode"] = vp_exp.get("mode")
+                vp_meta["experiment_count"] = int((vp_exp.get("summary") or {}).get("experimental_count") or 0)
+            if volume_price_watch.get("intraday_snapshot_path"):
+                vp_meta["intraday_snapshot_path"] = str(volume_price_watch["intraday_snapshot_path"])
+            metadata["volume_price_watch_summary"] = vp_meta
         if stock_charts is not None and isinstance(stock_charts.get("summary"), dict):
             metadata["stock_charts_summary"] = stock_charts["summary"]
         publish_files: list[tuple[Path, bytes]] = [(output, html_bytes)]
