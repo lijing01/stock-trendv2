@@ -1,0 +1,1 @@
+{"planning_state":"complete","planning_artifacts":[".omx/plans/prd-weak-turn.md",".omx/plans/test-spec-weak-turn.md"],"ralplan_architect_review":{"order":1,"verdict":"APPROVE","round":2,"summary":"独立存档，版本审批，严格前向验证"},"ralplan_critic_review":{"order":2,"verdict":"APPROVE","round":2,"summary":"延期终态、审批和诊断输出已闭合"},"ralplan_consensus_gate":{"complete":true}}
