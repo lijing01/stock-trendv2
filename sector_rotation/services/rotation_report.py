@@ -8,7 +8,7 @@ from html import escape
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 
@@ -1026,6 +1026,38 @@ def _render_selection_review(selection: Mapping[str, Any]) -> str:
     )
 
 
+def _volume_price_pattern_class(pattern_key: Any) -> str:
+    """Return the shared badge class for A/B/C and multi-pattern hits."""
+    parts = {part.strip() for part in str(pattern_key or "").split("+") if part.strip()}
+    if len(parts) > 1:
+        return "role-cand"
+    if parts == {"A"}:
+        return "role-launch"
+    if parts == {"C"}:
+        return "role-life"
+    return "role-basic"
+
+
+def _volume_price_c_summary(
+    payload: Mapping[str, Any],
+    items: Sequence[Mapping[str, Any]],
+    *,
+    enabled_label: str,
+) -> str:
+    """Render the C status without conflating zero hits, disabled, and legacy data."""
+    c_enabled = payload.get("c_enabled")
+    if c_enabled is False:
+        return '<span><b>C类</b> 未启用</span>'
+    if c_enabled is not True:
+        return '<span><b>C类</b> 未评估</span>'
+    c_count = sum(
+        1
+        for item in items
+        if "C" in {part.strip() for part in str(item.get("pattern_key") or "").split("+")}
+    )
+    return f'<span><b>{escape(enabled_label)}</b> {c_count}</span>'
+
+
 def _render_volume_price_watch_section(
     watch: Mapping[str, Any] | None,
     *,
@@ -1040,6 +1072,9 @@ def _render_volume_price_watch_section(
     is_intraday_est = bool(watch.get("is_intraday_estimate"))
     summary = watch.get("summary") or {}
     items = list(watch.get("items") or [])
+    c_summary_html = _volume_price_c_summary(watch, items, enabled_label="含C展示")
+    if watch.get("c_enabled") and "hit_c_count" in summary:
+        c_summary_html = f'<span><b>C类命中</b> {int(summary["hit_c_count"])}</span>' + c_summary_html
     min_score = float(watch.get("min_display_score") or 70.0)
     raw_qt = str(watch.get("quote_time") or "")
     qt_short = raw_qt[11:19] if len(raw_qt) >= 19 else raw_qt
@@ -1078,7 +1113,8 @@ def _render_volume_price_watch_section(
         f'<span><b>日期</b> {escape(display_date)}</span>'
         f'<span><b>A类命中</b> {int(summary.get("hit_a_count") or 0)}</span>'
         f'<span><b>B类命中</b> {int(summary.get("hit_b_count") or 0)}</span>'
-        f'<span><b>双命中</b> {int(summary.get("both_hit_count") or 0)}</span>'
+        f'<span><b>A+B命中</b> {int(summary.get("both_hit_count") or 0)}</span>'
+        f'{c_summary_html}'
         f'<span><b>去重命中</b> {int(summary.get("dedup_hit_count") or 0)}</span>'
         f'<span><b>过线(≥{min_score:.0f}分)</b> {int(summary.get("passed_threshold_count") or 0)}</span>'
         f'<span><b>实际展示</b> {int(summary.get("displayed_count") or len(items))} / {int(watch.get("top_n") or 20)}</span>'
@@ -1091,9 +1127,16 @@ def _render_volume_price_watch_section(
     if status == "unavailable":
         body_html = ""
     elif not items:
+        shape_scope = (
+            "A/B/C 三类形态"
+            if watch.get("c_enabled") is True
+            else "A/B 两类形态（C类未启用）"
+            if watch.get("c_enabled") is False
+            else "A/B 两类形态（C类未评估）"
+        )
         body_html = (
             '<div class="table-wrap"><p class="empty-note">'
-            f"今日暂无达到 {min_score:.0f} 分展示线的量价形态标的（两类形态共享 Top 20，允许空榜，不足不补）。"
+            f"今日暂无达到 {min_score:.0f} 分展示线的量价形态标的（{shape_scope}共享 Top 20，允许空榜，不足不补）。"
             "</p></div>"
         )
     else:
@@ -1104,11 +1147,7 @@ def _render_volume_price_watch_section(
             name = str(item.get("stock_name") or code)
             pat_key = str(item.get("pattern_key") or "")
             pat_label = str(item.get("pattern_label") or pat_key)
-            pat_cls = (
-                "role-cand"
-                if pat_key == "A+B"
-                else ("role-launch" if pat_key == "A" else "role-basic")
-            )
+            pat_cls = _volume_price_pattern_class(pat_key)
             score = float(item.get("score") or 0.0)
             pct = item.get("pct_change")
             if pct is not None:
@@ -1147,7 +1186,7 @@ def _render_volume_price_watch_section(
                 f'data-pattern="{escape(pat_key)}">'
                 f"<th>{rank}</th>"
                 f'<td class="left">{stock_cell}</td>'
-                f'<td><span class="role {pat_cls}">{escape(pat_label)}</span></td>'
+                f'<td>{escape(pat_key) + " " if "C" in pat_key else ""}<span class="role {pat_cls}">{escape(pat_label)}</span></td>'
                 f"<td><b>{score:.1f}</b></td>"
                 f"<td>{pct_html}</td>"
                 f"<td>{escape(vol_ratio_txt)}</td>"
@@ -1493,6 +1532,13 @@ def _render_volume_price_resonance_section(
     unk_cnt = int(counts.get("unknown_count") or 0)
     ret_rate = counts.get("retention_rate")
     ret_txt = f"{float(ret_rate) * 100:.1f}%" if ret_rate is not None else "—"
+    c_summary_html = _volume_price_c_summary(
+        resonance,
+        selected_items,
+        enabled_label="C类共振",
+    )
+    if status == "insufficient_data" and resonance.get("c_enabled"):
+        c_summary_html = '<span><b>C类共振</b> 数据不足</span>'
     formal_txt = "计入正式对照" if formal_eligible else "不计入正式对照（仅预览/等待）"
 
     summary_html = (
@@ -1504,6 +1550,7 @@ def _render_volume_price_resonance_section(
         f'<span><b>仅资金&gt;0</b> {pos_before}</span>'
         f'<span><b>覆盖率&lt;{min_cov_pct:.0f}%过滤</b> {pos_cov_flt}</span>'
         f'<span><b>无法判定</b> {unk_cnt}</span>'
+        f'{c_summary_html}'
         f'<span><b>入库口径</b> {escape(formal_txt)}</span>'
         f'<span><b>单位</b> 行业净流入：万元（原始元/1e4）</span>'
         f'<span><b>数据时点</b> known_at {escape(_fmt_res_ts(batch.get("known_at")))}'
@@ -1522,11 +1569,7 @@ def _render_volume_price_resonance_section(
             name = str(item.get("stock_name") or code)
             pat_key = str(item.get("pattern_key") or "")
             pat_label = str(item.get("pattern_label") or pat_key or "—")
-            pat_cls = (
-                "role-cand"
-                if pat_key == "A+B"
-                else ("role-launch" if pat_key == "A" else "role-basic")
-            )
+            pat_cls = _volume_price_pattern_class(pat_key)
             orig_score = item.get("orig_score")
             score_txt = f"{float(orig_score):.1f}" if orig_score is not None else "—"
             sector_name = str(item.get("sector_name") or "未知")
@@ -1563,11 +1606,12 @@ def _render_volume_price_resonance_section(
 
             rows_html.append(
                 f'<tr class="vp-res-row" data-new-rank="{new_rank}" data-orig-rank="{orig_rank}" '
-                f'data-stock-code="{escape(code)}" data-sector-id="{escape(sector_id)}">'
+                f'data-stock-code="{escape(code)}" data-sector-id="{escape(sector_id)}" '
+                f'data-pattern="{escape(pat_key)}">'
                 f"<th>{new_rank}</th>"
                 f"<td>{orig_rank}</td>"
                 f'<td class="left">{stock_cell}</td>'
-                f'<td><span class="role {pat_cls}">{escape(pat_label)}</span></td>'
+                f'<td>{escape(pat_key) + " " if "C" in pat_key else ""}<span class="role {pat_cls}">{escape(pat_label)}</span></td>'
                 f"<td><b>{escape(score_txt)}</b></td>"
                 f'<td class="left">{sector_cell}</td>'
                 f"<td>{mna_html}</td>"

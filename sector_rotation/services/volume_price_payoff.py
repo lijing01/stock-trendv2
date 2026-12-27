@@ -765,6 +765,8 @@ def _subpattern_label(trade: Mapping[str, Any]) -> str:
     if primary == "A":
         bg = str(trade.get("background_type") or "")
         return "A_sideways" if bg == "sideways" else "A_downtrend"
+    if primary == "C":
+        return "C_pb2_10"
     pb = trade.get("pullback_days")
     if pb is not None and int(pb) == 1:
         return "B_pb1"
@@ -782,6 +784,7 @@ def stratify_payoff_metrics(
         "A_downtrend": [],
         "B_pb1": [],
         "B_pb2_5": [],
+        "C_pb2_10": [],
     }
     by_score_bucket: dict[str, list[Mapping[str, Any]]] = {lbl: [] for lbl, _, _ in SCORE_BUCKETS}
     by_sub_and_score: dict[str, dict[str, list[Mapping[str, Any]]]] = {
@@ -894,6 +897,22 @@ def build_experimental_watch_selection(
     dropped_low_rr_count = 0
     rule_summary = ""
 
+    def rank_by_slots(pool):
+        ranked = {}
+        specials = []
+        for pattern in ("A", "B", "C"):
+            rows, extra = _rerank_pattern_pool_preserving_specials(
+                [row for row in pool if row.get("primary_pattern") == pattern]
+            )
+            ranked[pattern] = iter(rows)
+            specials.extend(extra)
+        result = []
+        for slot in baseline_items[:top_n]:
+            row = next(ranked[slot.get("primary_pattern") or "A"], None)
+            if row is not None:
+                result.append(row)
+        return result, specials
+
     if mode == "only_a_displayed":
         selected = [dict(it) for it in baseline_items if it.get("primary_pattern") == "A"]
         rule_summary = "仅保留原入榜 A 类（空位留现金，诊断对照）"
@@ -903,20 +922,7 @@ def build_experimental_watch_selection(
         selected = a_all[:top_n]
         rule_summary = f"全部主形态 A 按原分取前 {top_n}（取消 {min_display_score:.0f} 分线，诊断对照）"
     elif mode == "rerank_in_pattern":
-        a_pool = [it for it in passed_pool if it.get("primary_pattern") == "A"]
-        b_pool = [it for it in passed_pool if it.get("primary_pattern") == "B"]
-        a_ranked, a_spec = _rerank_pattern_pool_preserving_specials(a_pool)
-        b_ranked, b_spec = _rerank_pattern_pool_preserving_specials(b_pool)
-        special_items = a_spec + b_spec
-        slot_seq = [str(it.get("primary_pattern") or "A") for it in baseline_items[:top_n]]
-        ai, bi = 0, 0
-        for pat in slot_seq:
-            if pat == "A" and ai < len(a_ranked):
-                selected.append(a_ranked[ai])
-                ai += 1
-            elif pat == "B" and bi < len(b_ranked):
-                selected.append(b_ranked[bi])
-                bi += 1
+        selected, special_items = rank_by_slots(passed_pool)
         rule_summary = "原过线池各主形态内按空间风险比重排，沿用原榜形态席位顺序"
     elif mode in ("filter_rr_1x", "filter_rr_1x_orig_order"):
         kept: list[dict[str, Any]] = []
@@ -932,23 +938,7 @@ def build_experimental_watch_selection(
                 special_items.append(it)
                 kept.append(it)
         if mode == "filter_rr_1x":
-            a_kept, _ = _rerank_pattern_pool_preserving_specials(
-                [x for x in kept if x.get("primary_pattern") == "A"]
-            )
-            b_kept, _ = _rerank_pattern_pool_preserving_specials(
-                [x for x in kept if x.get("primary_pattern") == "B"]
-            )
-            # Re-interleave following original pattern slot order up to available items, then append leftovers
-            slot_seq = [str(it.get("primary_pattern") or "A") for it in baseline_items[:top_n]]
-            ai, bi = 0, 0
-            for pat in slot_seq:
-                if pat == "A" and ai < len(a_kept):
-                    selected.append(a_kept[ai])
-                    ai += 1
-                elif pat == "B" and bi < len(b_kept):
-                    selected.append(b_kept[bi])
-                    bi += 1
-            # Do not cross-fill A slots with B or vice versa if slot exhausted? Wait: if fewer than top_n,
+            selected, _ = rank_by_slots(kept)
             # preserve remaining valid kept items by score desc up to top_n
             chosen_codes = {x["stock_code"] for x in selected}
             for x in kept:
@@ -964,7 +954,7 @@ def build_experimental_watch_selection(
     elif mode in ("filter_b_rr_1x", "filter_b_rr_1x_rerank"):
         kept = []
         for it in passed_pool:
-            if it.get("primary_pattern") == "A":
+            if it.get("primary_pattern") != "B":
                 kept.append(it)
                 if it.get("space_risk_status") != "valid":
                     special_items.append(it)
@@ -986,15 +976,15 @@ def build_experimental_watch_selection(
             b_iter = iter(b_kept)
             merged: list[dict[str, Any]] = []
             for it in kept:
-                if it.get("primary_pattern") == "A":
+                if it.get("primary_pattern") != "B":
                     merged.append(it)
                 else:
                     merged.append(next(b_iter))
             selected = merged[:top_n]
-            rule_summary = f"固定 A 类；B 类剔除空间风险比 < {min_space_risk_ratio:.1f}x 并按空间风险比重排"
+            rule_summary = f"固定非 B 类；B 类剔除空间风险比 < {min_space_risk_ratio:.1f}x 并按空间风险比重排"
         else:
             selected = kept[:top_n]
-            rule_summary = f"固定 A 类；B 类剔除空间风险比 < {min_space_risk_ratio:.1f}x（保留原分排序）"
+            rule_summary = f"固定非 B 类；B 类剔除空间风险比 < {min_space_risk_ratio:.1f}x（保留原分排序）"
     else:
         raise ValueError(f"Unsupported experimental watch mode: {mode}")
 

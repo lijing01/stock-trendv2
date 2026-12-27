@@ -1104,6 +1104,7 @@ def _build_volume_price_watch(
     from .volume_price_watch import (
         make_unavailable_watch_payload,
         resolve_volume_price_watch,
+        VolumePriceWatchConfig,
     )
 
     if db_path is None or not db_path.is_file():
@@ -1191,6 +1192,7 @@ def _build_volume_price_watch(
             intraday_quotes=intraday_quotes,
             quote_time=quote_time,
             close_baseline_watch=close_baseline_watch,
+            config=VolumePriceWatchConfig(enable_c=getattr(config, "vp_watch_c_enabled", True)),
             include_experiment=bool(getattr(config, "vp_watch_experiment_enabled", True)),
             active_version=str(getattr(config, "vp_watch_active_version", "baseline_v1") or "baseline_v1"),
             experiment_mode=str(getattr(config, "vp_watch_experiment_mode", "filter_b_rr_1x") or "filter_b_rr_1x"),
@@ -1679,6 +1681,17 @@ def run(
                 decision.target_date,
                 "已有盘后报告缺少完整双板块点时数据，重新补齐并生成",
             )
+
+    # Rebuild only today's report. Historical close snapshots remain immutable.
+    if decision.action == "reuse" and decision.target_date == now.date() and previous:
+        from .volume_price_watch import VP_WATCH_CONFIG_VERSION
+
+        cached_watch = previous.get("volume_price_watch_summary")
+        if cached_watch and (
+            cached_watch.get("config_version") != VP_WATCH_CONFIG_VERSION
+            or cached_watch.get("requested_c_enabled") != getattr(cfg, "vp_watch_c_enabled", True)
+        ):
+            decision = Decision("generate", decision.report_status, decision.target_date, "量价观察规则已更新")
 
     if force and decision.action == "reuse" and decision.target_date == now.date():
         decision = Decision(
@@ -2486,7 +2499,13 @@ def run(
         if volume_price_watch is not None:
             vp_sum = volume_price_watch.get("summary") or {}
             vp_exp = volume_price_watch.get("experiment") if isinstance(volume_price_watch.get("experiment"), dict) else None
+            from .volume_price_watch import VP_WATCH_CONFIG_VERSION
+
             vp_meta: dict[str, Any] = {
+                "config_version": VP_WATCH_CONFIG_VERSION,
+                "requested_c_enabled": getattr(cfg, "vp_watch_c_enabled", True),
+                "c_enabled": volume_price_watch.get("c_enabled"),
+                "hit_c_count": vp_sum.get("hit_c_count"),
                 "status": volume_price_watch.get("status"),
                 "display_date": volume_price_watch.get("display_date"),
                 "active_version": volume_price_watch.get("active_version", "baseline_v1"),

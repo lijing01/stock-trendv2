@@ -898,14 +898,17 @@ def _run_kline_backfill(repo, args, cfg):
 
 def _run_watch_replay(db_path, args):
     from .services.volume_price_watch import (
+        VolumePriceWatchConfig,
         replay_volume_price_watch_duckdb,
         run_payoff_study_duckdb,
     )
 
+    watch_config = VolumePriceWatchConfig(enable_c=Config().vp_watch_c_enabled)
     if args.study:
         result = run_payoff_study_duckdb(
             db_path,
             source=args.source,
+            config=watch_config,
             tuning_ratio=args.tuning_ratio,
             primary_cost_bps=args.cost_bps,
             min_space_risk_ratio=args.min_rr,
@@ -916,6 +919,7 @@ def _run_watch_replay(db_path, args):
         result = replay_volume_price_watch_duckdb(
             db_path,
             source=args.source,
+            config=watch_config,
             tuning_ratio=args.tuning_ratio,
             include_trade_details=bool(args.include_trades),
         )

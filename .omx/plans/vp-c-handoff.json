@@ -1,0 +1,1 @@
+{"state":"complete","planning_artifacts":[".omx/plans/prd-vp-c.md",".omx/plans/test-spec-vp-c.md"],"ralplan_architect_review":{"order":1,"verdict":"APPROVE","summary":"收盘基准版本兼容，技术验收与三态明确"},"ralplan_critic_review":{"order":2,"verdict":"APPROVE","summary":"固定正例贯通两榜，历史回放仅记录风险"},"ralplan_consensus_gate":{"complete":true}}

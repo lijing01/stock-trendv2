@@ -2212,3 +2212,61 @@ def test_spec7_bootstrap_101_vs_100_invalid_pr_draws_threshold(monkeypatch: pyte
     assert b100["ci_estimable"] is True
     assert b100["delta_payoff_ratio_ci95"][0] is not None
     assert b100["delta_payoff_ratio_ci95"][1] is not None
+
+
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_c_watch_state_and_rank_survive_capital_filter(enabled):
+    patterns = ["C", "A+C", "B+C", "A+B+C"] if enabled else ["A", "B"]
+    items = [_make_watch_item(rank, f"6000{rank:02}", pattern_key=key)
+             for rank, key in enumerate(patterns, 1)]
+    watch = _make_watch_payload(items)
+    if enabled is not None:
+        watch["c_enabled"] = enabled
+    result = build_volume_price_resonance(
+        watch_payload=watch, source="tdx", trade_date=DAY_T,
+        report_status="close", known_at=KNOWN_AT,
+        industry_members_snapshot=_make_members_snapshot(
+            {"HY_A": [row["stock_code"] for row in items]}),
+        capital_rows=[_make_capital_row("HY_A", 1_000_000, member_count=len(items))],
+    )
+    assert result.get("c_enabled") is enabled
+    assert [(row["orig_rank"], row["pattern_key"]) for row in result["selected_items"]] == list(enumerate(patterns, 1))
+
+
+@pytest.mark.parametrize("mode", ["filter_b_rr_1x", "filter_b_rr_1x_rerank", "rerank_in_pattern", "filter_rr_1x"])
+def test_c_experiment_preserves_pattern_slots(mode):
+    from sector_rotation.services.volume_price_payoff import build_experimental_watch_selection
+
+    rows = [dict(_make_watch_item(i, f"6000{i:02}", pattern_key=p),
+                 primary_pattern=p, space_risk_status="valid",
+                 space_risk_ratio=0.5 if p == "C" else 2.0)
+            for i, p in enumerate(("C", "B", "A"), 1)]
+    result = build_experimental_watch_selection(rows, rows, mode=mode)
+    expected = ["B", "A"] if mode == "filter_rr_1x" else ["C", "B", "A"]
+    assert [row["primary_pattern"] for row in result["items"]] == expected
+
+
+def test_c_series_reaches_both_close_tables():
+    from sector_rotation.services.rotation_report import (
+        _render_volume_price_resonance_section, _render_volume_price_watch_section,
+    )
+    from sector_rotation.services.volume_price_watch import build_volume_price_watch
+    from sector_rotation.tests.path_c_fixtures import make_path_c_series
+
+    days = [DAY_T - timedelta(days=i) for i in range(110, -1, -1)
+            if (DAY_T - timedelta(days=i)).weekday() < 5][-75:]
+    code = "000888"
+    watch = build_volume_price_watch(
+        {code: make_path_c_series(code, days)}, days, as_of=DAY_T, include_experiment=True,
+    )
+    result = build_volume_price_resonance(
+        watch_payload=watch, source="tdx", trade_date=DAY_T,
+        report_status="close", known_at=KNOWN_AT,
+        industry_members_snapshot=_make_members_snapshot({"HY_A": [code]}),
+        capital_rows=[_make_capital_row("HY_A", 1_000_000, member_count=1)],
+    )
+    assert result["selected_items"], (watch["summary"], result["status_reason"], result["counts"])
+    assert result["selected_items"][0]["stock_code"] == code
+    for html in (_render_volume_price_watch_section(watch), _render_volume_price_resonance_section(result)):
+        assert 'data-pattern="C"' in html
+        assert '波段上涨缩量回调' in html

@@ -1,4 +1,4 @@
-"""Volume-Price Pattern Watchlist Top 20 (Path A: post-consolidation/pullback breakout; Path B: post-surge low-volume pullback).
+"""Volume-Price Pattern Watchlist Top 20 (Paths A/B/C).
 
 Independent watchlist rendered at the end of the rotation report (before footer) and
 published as `selection.json["volume_price_watch"]`. Strictly read-only on DuckDB;
@@ -42,13 +42,18 @@ from .volume_price_payoff import (
 
 PATTERN_A_CODE = "A"
 PATTERN_B_CODE = "B"
+PATTERN_C_CODE = "C"
 VP_WATCH_BASELINE_VERSION = "baseline_v1"
 VP_WATCH_EXPERIMENTAL_VERSION = "payoff_exp_v1"
-VP_WATCH_CONFIG_VERSION = "vp_watch_v1_payoff_p0p2"
+VP_WATCH_CONFIG_VERSION = "vp_watch_v1_payoff_p0p2_path_c"
 PATTERN_LABELS: dict[str, str] = {
     "A": "放量小涨",
     "B": "缩量回调",
+    "C": "波段上涨缩量回调",
     "A+B": "放量小涨+缩量回调",
+    "A+C": "放量小涨+波段上涨缩量回调",
+    "B+C": "缩量回调+波段上涨缩量回调",
+    "A+B+C": "放量小涨+缩量回调+波段上涨缩量回调",
 }
 BG_LABELS: dict[str, str] = {
     "sideways": "横盘",
@@ -89,6 +94,22 @@ class VolumePriceWatchConfig:
     b_climax_drop_pct: float = -0.05
     b_ma20_window: int = 20
     b_ma20_min_slope_ratio: float = 0.998
+    # Path C: medium-term volume-backed rise followed by a low-volume pullback
+    enable_c: bool = True
+    c_peak_lookback_days: int = 11
+    c_min_pullback_days: int = 2
+    c_max_pullback_days: int = 10
+    c_base_lookback_days: int = 20
+    c_min_surge_days: int = 6
+    c_max_surge_days: int = 20
+    c_min_surge_return: float = 0.15
+    c_base_vol_days: int = 5
+    c_min_surge_up_vol_ratio: float = 1.30
+    c_min_surge_peak_vol_ratio: float = 1.50
+    c_max_pullback_vol_ratio: float = 0.75
+    c_max_today_vol_ratio: float = 0.80
+    c_max_retracement: float = 0.50
+    c_climax_drop_pct: float = -0.05
     # Industry breadth score
     min_industry_peers: int = 10
     neutral_industry_score: float = 5.0
@@ -145,6 +166,32 @@ class PathBEval:
     retracement: float | None = None
     peak_close: float | None = None
     pullback_min_low: float | None = None
+    ma20: float | None = None
+    prev_ma20: float | None = None
+    volume_score: float = 0.0
+    price_score: float = 0.0
+    structure_score: float = 0.0
+    reason: str = ""
+    window_missing: bool = False
+
+
+@dataclass(frozen=True)
+class PathCEval:
+    passed: bool
+    base_date: date | None = None
+    peak_date: date | None = None
+    surge_days: int | None = None
+    surge_return: float | None = None
+    surge_up_vol_ratio: float | None = None
+    surge_peak_vol_ratio: float | None = None
+    pullback_days: int | None = None
+    pullback_vol_ratio: float | None = None
+    today_vol_ratio: float | None = None
+    retracement: float | None = None
+    peak_close: float | None = None
+    pullback_min_low: float | None = None
+    ma5: float | None = None
+    ma10: float | None = None
     ma20: float | None = None
     prev_ma20: float | None = None
     volume_score: float = 0.0
@@ -778,6 +825,173 @@ def evaluate_path_b(
     )
 
 
+def evaluate_path_c(
+    by_day: Mapping[date, StockDailyBar],
+    days: Sequence[date],
+    *,
+    config: VolumePriceWatchConfig | None = None,
+) -> PathCEval:
+    """Path C: medium-term volume-backed rise followed by a low-volume pullback."""
+    cfg = config or VolumePriceWatchConfig()
+    if not cfg.enable_c:
+        return PathCEval(False)
+
+    t_idx = len(days) - 1
+    minimum_idx = max(cfg.c_peak_lookback_days - 1, 20)
+    if t_idx < minimum_idx:
+        return PathCEval(False, window_missing=True)
+
+    today = by_day.get(days[t_idx])
+    if not _valid_ohlc_bar(today):
+        return PathCEval(False, window_missing=True)
+    assert today is not None
+    today_c = _finite_pos(today.eff_close)
+    today_v = _finite_pos(today.volume)
+    ma5 = _stock_ma(by_day, days, 5, end_offset=0)
+    ma10 = _stock_ma(by_day, days, 10, end_offset=0)
+    ma20 = _stock_ma(by_day, days, 20, end_offset=0)
+    prev_ma20 = _stock_ma(by_day, days, 20, end_offset=1)
+    if None in (today_c, today_v, ma5, ma10, ma20, prev_ma20):
+        return PathCEval(False, window_missing=True)
+    assert today_c is not None and today_v is not None
+    assert ma5 is not None and ma10 is not None and ma20 is not None and prev_ma20 is not None
+
+    eps = 1e-12
+    if today_c < ma5 - eps or ma5 <= ma10 + eps or ma10 <= ma20 + eps or ma20 <= prev_ma20 + eps:
+        return PathCEval(False, ma5=ma5, ma10=ma10, ma20=ma20, prev_ma20=prev_ma20)
+
+    peak_start = max(0, t_idx - cfg.c_peak_lookback_days + 1)
+    peak_candidates: list[tuple[float, int]] = []
+    for idx in range(peak_start, t_idx + 1):
+        bar = by_day.get(days[idx])
+        close = _finite_pos(bar.eff_close) if bar is not None and not bar.is_suspended else None
+        if close is None:
+            return PathCEval(False, window_missing=True)
+        peak_candidates.append((close, idx))
+    peak_close, peak_idx = max(peak_candidates, key=lambda item: (item[0], item[1]))
+    pullback_days = t_idx - peak_idx
+    if not (cfg.c_min_pullback_days <= pullback_days <= cfg.c_max_pullback_days):
+        return PathCEval(False, peak_date=days[peak_idx], pullback_days=pullback_days)
+
+    base_start = peak_idx - cfg.c_base_lookback_days
+    if base_start < 0:
+        return PathCEval(False, peak_date=days[peak_idx], pullback_days=pullback_days, window_missing=True)
+    base_candidates: list[tuple[float, int]] = []
+    for idx in range(base_start, peak_idx):
+        bar = by_day.get(days[idx])
+        close = _finite_pos(bar.eff_close) if bar is not None and not bar.is_suspended else None
+        if close is None:
+            return PathCEval(False, peak_date=days[peak_idx], pullback_days=pullback_days, window_missing=True)
+        base_candidates.append((close, idx))
+    base_close, base_idx = min(base_candidates, key=lambda item: (item[0], -item[1]))
+    surge_days = peak_idx - base_idx
+    common = {
+        "base_date": days[base_idx],
+        "peak_date": days[peak_idx],
+        "surge_days": surge_days,
+        "pullback_days": pullback_days,
+        "ma5": ma5,
+        "ma10": ma10,
+        "ma20": ma20,
+        "prev_ma20": prev_ma20,
+    }
+    if not (cfg.c_min_surge_days <= surge_days <= cfg.c_max_surge_days):
+        return PathCEval(False, **common)
+
+    surge_return = peak_close / base_close - 1.0
+    if surge_return < cfg.c_min_surge_return - eps:
+        return PathCEval(False, surge_return=surge_return, **common)
+
+    retracement = (peak_close - today_c) / (peak_close - base_close)
+    if not (eps < retracement <= cfg.c_max_retracement + eps):
+        return PathCEval(False, surge_return=surge_return, retracement=retracement, **common)
+
+    base_vol_start = base_idx - cfg.c_base_vol_days + 1
+    if base_vol_start < 0:
+        return PathCEval(False, surge_return=surge_return, retracement=retracement, window_missing=True, **common)
+    base_vols: list[float] = []
+    for idx in range(base_vol_start, base_idx + 1):
+        bar = by_day.get(days[idx])
+        vol = _finite_pos(bar.volume) if bar is not None and not bar.is_suspended else None
+        if vol is None:
+            return PathCEval(False, surge_return=surge_return, retracement=retracement, window_missing=True, **common)
+        base_vols.append(vol)
+    base_avg_vol = sum(base_vols) / len(base_vols)
+
+    surge_up_vols: list[float] = []
+    for idx in range(base_idx + 1, peak_idx + 1):
+        bar = by_day.get(days[idx])
+        prev_bar = by_day.get(days[idx - 1])
+        vol = _finite_pos(bar.volume) if bar is not None and not bar.is_suspended else None
+        curr_c = _finite_pos(bar.eff_close) if bar is not None else None
+        prev_c = _finite_pos(prev_bar.eff_close) if prev_bar is not None else None
+        if vol is None or curr_c is None or prev_c is None:
+            return PathCEval(False, surge_return=surge_return, retracement=retracement, window_missing=True, **common)
+        if curr_c > prev_c:
+            surge_up_vols.append(vol)
+    if not surge_up_vols:
+        return PathCEval(False, surge_return=surge_return, retracement=retracement, **common)
+
+    surge_avg_vol = sum(surge_up_vols) / len(surge_up_vols)
+    surge_ratio = surge_avg_vol / base_avg_vol
+    surge_peak_ratio = max(surge_up_vols) / base_avg_vol
+    volume_common = {
+        "surge_return": surge_return,
+        "surge_up_vol_ratio": surge_ratio,
+        "surge_peak_vol_ratio": surge_peak_ratio,
+        "retracement": retracement,
+        **common,
+    }
+    if surge_ratio < cfg.c_min_surge_up_vol_ratio - eps or surge_peak_ratio < cfg.c_min_surge_peak_vol_ratio - eps:
+        return PathCEval(False, **volume_common)
+
+    pullback_vols: list[float] = []
+    pullback_lows: list[float] = []
+    for idx in range(peak_idx + 1, t_idx + 1):
+        bar = by_day.get(days[idx])
+        prev_bar = by_day.get(days[idx - 1])
+        vol = _finite_pos(bar.volume) if bar is not None and not bar.is_suspended else None
+        curr_c = _finite_pos(bar.eff_close) if bar is not None else None
+        prev_c = _finite_pos(prev_bar.eff_close) if prev_bar is not None else None
+        curr_l = _finite_pos(bar.eff_low) if bar is not None else None
+        if vol is None or curr_c is None or prev_c is None or curr_l is None:
+            return PathCEval(False, window_missing=True, **volume_common)
+        if curr_c / prev_c - 1.0 <= cfg.c_climax_drop_pct + eps and vol >= surge_avg_vol - eps:
+            return PathCEval(False, **volume_common)
+        pullback_vols.append(vol)
+        pullback_lows.append(curr_l)
+
+    pullback_ratio = sum(pullback_vols) / len(pullback_vols) / surge_avg_vol
+    today_ratio = today_v / surge_avg_vol
+    if pullback_ratio > cfg.c_max_pullback_vol_ratio + eps or today_ratio > cfg.c_max_today_vol_ratio + eps:
+        return PathCEval(
+            False,
+            pullback_vol_ratio=pullback_ratio,
+            today_vol_ratio=today_ratio,
+            **volume_common,
+        )
+
+    volume_score = 35.0 * _clamp01((0.85 - pullback_ratio) / 0.50)
+    price_score = 30.0 * _clamp01(1.0 - abs(retracement - 0.25) / 0.35)
+    structure_score = 25.0 * _clamp01((surge_ratio - 1.0) / 1.0)
+    reason = (
+        f"波段放量涨 {surge_return * 100:.1f}%({surge_ratio:.1f}倍量/{surge_days}日)，"
+        f"缩量回调 {pullback_days} 日(缩量比 {pullback_ratio:.2f})，回吐 {retracement * 100:.1f}%"
+    )
+    return PathCEval(
+        True,
+        pullback_vol_ratio=pullback_ratio,
+        today_vol_ratio=today_ratio,
+        peak_close=peak_close,
+        pullback_min_low=min(pullback_lows),
+        volume_score=volume_score,
+        price_score=price_score,
+        structure_score=structure_score,
+        reason=reason,
+        **volume_common,
+    )
+
+
 def compute_industry_breadth_scores(
     indexed: Mapping[str, Mapping[date, StockDailyBar]],
     as_of: date,
@@ -924,7 +1138,10 @@ def build_volume_price_watch(
 
     hit_a_count = 0
     hit_b_count = 0
+    hit_c_count = 0
     both_hit_count = 0
+    multi_hit_count = 0
+    pattern_counts = {key: 0 for key in PATTERN_LABELS}
     all_hits: list[dict[str, Any]] = []
 
     for code in eligible_codes:
@@ -932,9 +1149,10 @@ def build_volume_price_watch(
         today = by_day[as_of]
         ev_a = evaluate_path_a(by_day, days, config=cfg)
         ev_b = evaluate_path_b(by_day, days, config=cfg)
+        ev_c = evaluate_path_c(by_day, days, config=cfg)
 
-        if not ev_a.passed and not ev_b.passed:
-            if ev_a.window_missing and ev_b.window_missing:
+        if not ev_a.passed and not ev_b.passed and not ev_c.passed:
+            if ev_a.window_missing and ev_b.window_missing and (not cfg.enable_c or ev_c.window_missing):
                 filter_diag["excluded_counts"]["missing_required_window"] += 1
             continue
 
@@ -942,6 +1160,8 @@ def build_volume_price_watch(
             hit_a_count += 1
         if ev_b.passed:
             hit_b_count += 1
+        if ev_c.passed:
+            hit_c_count += 1
         if ev_a.passed and ev_b.passed:
             both_hit_count += 1
 
@@ -963,29 +1183,25 @@ def build_volume_price_watch(
 
         score_a = (ev_a.volume_score + ev_a.price_score + ev_a.structure_score + ind_score) if ev_a.passed else None
         score_b = (ev_b.volume_score + ev_b.price_score + ev_b.structure_score + ind_score) if ev_b.passed else None
+        score_c = (ev_c.volume_score + ev_c.price_score + ev_c.structure_score + ind_score) if ev_c.passed else None
 
         hit_patterns: list[str] = []
         if ev_a.passed:
             hit_patterns.append(PATTERN_A_CODE)
         if ev_b.passed:
             hit_patterns.append(PATTERN_B_CODE)
+        if ev_c.passed:
+            hit_patterns.append(PATTERN_C_CODE)
 
-        if score_a is not None and score_b is not None:
-            primary_pattern = PATTERN_A_CODE if score_a >= score_b else PATTERN_B_CODE
-            final_score = max(score_a, score_b)
-            pattern_key = "A+B"
-            reason = f"{ev_a.reason}；{ev_b.reason}"
-        elif score_a is not None:
-            primary_pattern = PATTERN_A_CODE
-            final_score = score_a
-            pattern_key = "A"
-            reason = ev_a.reason
-        else:
-            assert score_b is not None
-            primary_pattern = PATTERN_B_CODE
-            final_score = score_b
-            pattern_key = "B"
-            reason = ev_b.reason
+        scores = {PATTERN_A_CODE: score_a, PATTERN_B_CODE: score_b, PATTERN_C_CODE: score_c}
+        primary_pattern = max(hit_patterns, key=lambda code: (scores[code], -hit_patterns.index(code)))
+        final_score = float(scores[primary_pattern])
+        pattern_key = "+".join(hit_patterns)
+        evals = {PATTERN_A_CODE: ev_a, PATTERN_B_CODE: ev_b, PATTERN_C_CODE: ev_c}
+        pattern_counts[pattern_key] += 1
+        if len(hit_patterns) > 1:
+            multi_hit_count += 1
+        reason = "；".join(evals[code].reason for code in hit_patterns)
 
         prev_bar = by_day.get(days[-2]) if len(days) >= 2 else None
         today_c = _finite_pos(today.eff_close)
@@ -1001,9 +1217,12 @@ def build_volume_price_watch(
         if primary_pattern == PATTERN_A_CODE:
             res_px = ev_a.bg_high
             inv_px = ev_a.today_low
-        else:
+        elif primary_pattern == PATTERN_B_CODE:
             res_px = ev_b.peak_close
             inv_px = ev_b.pullback_min_low
+        else:
+            res_px = ev_c.peak_close
+            inv_px = ev_c.pullback_min_low
         sr = compute_space_risk_metrics(
             ref_close=today_c,
             resistance=res_px,
@@ -1011,32 +1230,49 @@ def build_volume_price_watch(
             atr14=atr14,
         )
 
-        # Unified display metrics
-        vol_ratio = ev_a.vol_ratio_5d if ev_a.passed else ev_b.surge_up_vol_ratio
-        bg_or_pb_days = (
-            f"背景{ev_a.bg_days}日({BG_LABELS.get(ev_a.background or '', '')}) / 回调{ev_b.pullback_days}日"
-            if (ev_a.passed and ev_b.passed)
-            else (
-                f"{BG_LABELS.get(ev_a.background or '', '背景')}{ev_a.bg_days}日"
-                if ev_a.passed
-                else f"回调{ev_b.pullback_days}日"
-            )
-        )
+        # Legacy A+B displays the five-day A volume ratio even when B scores higher.
+        if primary_pattern == PATTERN_A_CODE or pattern_key == "A+B":
+            vol_ratio = ev_a.vol_ratio_5d
+        elif primary_pattern == PATTERN_B_CODE:
+            vol_ratio = ev_b.surge_up_vol_ratio
+        else:
+            vol_ratio = ev_c.surge_up_vol_ratio
+        primary_pullback = ev_c if ev_c.passed and (primary_pattern == PATTERN_C_CODE or not ev_b.passed) else ev_b
+        day_parts: list[str] = []
+        if ev_a.passed:
+            day_parts.append(f"{BG_LABELS.get(ev_a.background or '', '背景')}{ev_a.bg_days}日")
+        if ev_b.passed:
+            day_parts.append(f"回调{ev_b.pullback_days}日")
+        if ev_c.passed:
+            day_parts.append(f"波段{ev_c.surge_days}日/回调{ev_c.pullback_days}日")
+        bg_or_pb_days = " / ".join(day_parts)
 
-        primary_breakdown = (
+        primary_eval = evals[primary_pattern]
+        primary_breakdown = {
+            "volume": round(primary_eval.volume_score, 2),
+            "price": round(primary_eval.price_score, 2),
+            "structure": round(primary_eval.structure_score, 2),
+            "industry": round(ind_score, 2),
+        }
+
+        path_c = (
             {
-                "volume": round(ev_a.volume_score, 2),
-                "price": round(ev_a.price_score, 2),
-                "structure": round(ev_a.structure_score, 2),
-                "industry": round(ind_score, 2),
+                "base_date": ev_c.base_date.isoformat() if ev_c.base_date else None,
+                "peak_date": ev_c.peak_date.isoformat() if ev_c.peak_date else None,
+                "surge_days": ev_c.surge_days,
+                "surge_return": round(ev_c.surge_return, 4) if ev_c.surge_return is not None else None,
+                "surge_up_vol_ratio": round(ev_c.surge_up_vol_ratio, 3) if ev_c.surge_up_vol_ratio is not None else None,
+                "surge_peak_vol_ratio": round(ev_c.surge_peak_vol_ratio, 3) if ev_c.surge_peak_vol_ratio is not None else None,
+                "pullback_days": ev_c.pullback_days,
+                "pullback_vol_ratio": round(ev_c.pullback_vol_ratio, 3) if ev_c.pullback_vol_ratio is not None else None,
+                "today_vol_ratio": round(ev_c.today_vol_ratio, 3) if ev_c.today_vol_ratio is not None else None,
+                "retracement": round(ev_c.retracement, 4) if ev_c.retracement is not None else None,
+                "ma5": round(ev_c.ma5, 4) if ev_c.ma5 is not None else None,
+                "ma10": round(ev_c.ma10, 4) if ev_c.ma10 is not None else None,
+                "ma20": round(ev_c.ma20, 4) if ev_c.ma20 is not None else None,
             }
-            if primary_pattern == PATTERN_A_CODE
-            else {
-                "volume": round(ev_b.volume_score, 2),
-                "price": round(ev_b.price_score, 2),
-                "structure": round(ev_b.structure_score, 2),
-                "industry": round(ind_score, 2),
-            }
+            if ev_c.passed
+            else None
         )
 
         all_hits.append(
@@ -1048,10 +1284,15 @@ def build_volume_price_watch(
                 "pattern_label": PATTERN_LABELS[pattern_key],
                 "primary_pattern": primary_pattern,
                 "hit_patterns": hit_patterns,
+                "hit_count": len(hit_patterns),
+                "is_multi_hit": len(hit_patterns) > 1,
+                "is_dual_hit": len(hit_patterns) > 1,
                 "score": round(final_score, 2),
                 "score_raw": round(final_score, 6),
                 "score_a": round(score_a, 2) if score_a is not None else None,
                 "score_b": round(score_b, 2) if score_b is not None else None,
+                "score_c": round(score_c, 2) if score_c is not None else None,
+                "path_c": path_c,
                 "score_breakdown": primary_breakdown,
                 "close": round(float(today.close), 4) if today.close is not None else None,
                 "ref_close": sr["ref_close"],
@@ -1063,17 +1304,17 @@ def build_volume_price_watch(
                 "pct_change": round(pct_today, 4) if pct_today is not None else None,
                 "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
                 "vol_ratio_5d": round(ev_a.vol_ratio_5d, 2) if ev_a.vol_ratio_5d is not None else None,
-                "surge_up_vol_ratio": round(ev_b.surge_up_vol_ratio, 2) if ev_b.surge_up_vol_ratio is not None else None,
+                "surge_up_vol_ratio": round(primary_pullback.surge_up_vol_ratio, 2) if primary_pullback.surge_up_vol_ratio is not None else None,
                 "background_type": ev_a.background if ev_a.passed else None,
                 "bg_days": ev_a.bg_days if ev_a.passed else None,
                 "bg_amplitude": round(ev_a.bg_amplitude, 4) if (ev_a.passed and ev_a.bg_amplitude is not None) else None,
                 "bg_return": round(ev_a.bg_return, 4) if (ev_a.passed and ev_a.bg_return is not None) else None,
                 "close_pos": round(ev_a.close_pos, 3) if (ev_a.passed and ev_a.close_pos is not None) else None,
-                "pullback_days": ev_b.pullback_days if ev_b.passed else None,
-                "pullback_vol_ratio": round(ev_b.pullback_vol_ratio, 3) if (ev_b.passed and ev_b.pullback_vol_ratio is not None) else None,
-                "today_vol_ratio_u": round(ev_b.today_vol_ratio, 3) if (ev_b.passed and ev_b.today_vol_ratio is not None) else None,
-                "retracement": round(ev_b.retracement, 4) if (ev_b.passed and ev_b.retracement is not None) else None,
-                "surge_return": round(ev_b.surge_return, 4) if (ev_b.passed and ev_b.surge_return is not None) else None,
+                "pullback_days": primary_pullback.pullback_days if primary_pullback.passed else None,
+                "pullback_vol_ratio": round(primary_pullback.pullback_vol_ratio, 3) if (primary_pullback.passed and primary_pullback.pullback_vol_ratio is not None) else None,
+                "today_vol_ratio_u": round(primary_pullback.today_vol_ratio, 3) if (primary_pullback.passed and primary_pullback.today_vol_ratio is not None) else None,
+                "retracement": round(primary_pullback.retracement, 4) if (primary_pullback.passed and primary_pullback.retracement is not None) else None,
+                "surge_return": round(primary_pullback.surge_return, 4) if (primary_pullback.passed and primary_pullback.surge_return is not None) else None,
                 "days_label": bg_or_pb_days,
                 "industry_name": ind_name,
                 "industry_raw_name": ind_raw_name,
@@ -1116,6 +1357,7 @@ def build_volume_price_watch(
     payload: dict[str, Any] = {
         "schema_version": 1,
         "config_version": VP_WATCH_CONFIG_VERSION,
+        "c_enabled": bool(cfg.enable_c),
         "active_version": effective_active_version,
         "baseline_version": VP_WATCH_BASELINE_VERSION,
         "status": status,
@@ -1134,7 +1376,10 @@ def build_volume_price_watch(
             "eligible_stocks": filter_diag["eligible_count"],
             "hit_a_count": hit_a_count,
             "hit_b_count": hit_b_count,
+            "hit_c_count": hit_c_count,
             "both_hit_count": both_hit_count,
+            "multi_hit_count": multi_hit_count,
+            "pattern_counts": pattern_counts,
             "dedup_hit_count": len(all_hits),
             "passed_threshold_count": len(passed_threshold),
             "displayed_count": len(displayed),
@@ -1758,6 +2003,7 @@ def _build_trade_detail_record(
     sim_t3: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble deduplicated (trade_date, stock_code) trade detail record attributed to primary_pattern."""
+    hit_patterns = list(hit.get("hit_patterns") or [])
     rec = {
         "trade_date": signal_date.isoformat(),
         "split": split_name,
@@ -1765,13 +2011,19 @@ def _build_trade_detail_record(
         "stock_name": hit.get("stock_name"),
         "primary_pattern": str(hit["primary_pattern"]),
         "pattern_key": str(hit["pattern_key"]),
-        "is_dual_hit": len(hit.get("hit_patterns") or []) > 1,
-        "hit_patterns": list(hit.get("hit_patterns") or []),
+        # Keep is_dual_hit for existing consumers. Its historical meaning is
+        # "more than one path hit", which remains true for three-path hits.
+        "is_dual_hit": len(hit_patterns) > 1,
+        "is_multi_hit": len(hit_patterns) > 1,
+        "hit_count": len(hit_patterns),
+        "hit_patterns": hit_patterns,
         "background_type": hit.get("background_type"),
         "pullback_days": hit.get("pullback_days"),
         "score": float(hit["score"]),
         "score_a": hit.get("score_a"),
         "score_b": hit.get("score_b"),
+        "score_c": hit.get("score_c"),
+        "path_c": dict(hit.get("path_c") or {}),
         "score_breakdown": dict(hit.get("score_breakdown") or {}),
         "all_hits_rank": all_hits_rank,
         "passed_threshold_rank": passed_rank,
@@ -1866,10 +2118,11 @@ def replay_volume_price_watch_duckdb(
     score_samples: list[float] = []
     score_a_samples: list[float] = []
     score_b_samples: list[float] = []
+    score_c_samples: list[float] = []
 
     outcomes: dict[str, dict[str, list[dict[str, Any]]]] = {
-        "tuning": {"all_hits": [], "displayed_top20": [], "path_a": [], "path_b": []},
-        "holdout": {"all_hits": [], "displayed_top20": [], "path_a": [], "path_b": []},
+        "tuning": {"all_hits": [], "displayed_top20": [], "path_a": [], "path_b": [], "path_c": []},
+        "holdout": {"all_hits": [], "displayed_top20": [], "path_a": [], "path_b": [], "path_c": []},
     }
     immature_excluded = 0
     cross_boundary_excluded = 0
@@ -1914,7 +2167,13 @@ def replay_volume_price_watch_duckdb(
                 "eligible_stocks": sm["eligible_stocks"],
                 "hit_a": sm["hit_a_count"],
                 "hit_b": sm["hit_b_count"],
+                "hit_c": sm.get("hit_c_count", 0),
                 "both_hit": sm["both_hit_count"],
+                "multi_hit": sm.get("multi_hit_count", sm["both_hit_count"]),
+                "pattern_counts": {
+                    key: sum(1 for h in all_hits if str(h.get("pattern_key") or "") == key)
+                    for key in ("A", "B", "C", "A+B", "A+C", "B+C", "A+B+C")
+                },
                 "dedup_hit": sm["dedup_hit_count"],
                 "passed_threshold": sm["passed_threshold_count"],
                 "displayed": sm["displayed_count"],
@@ -1926,6 +2185,8 @@ def replay_volume_price_watch_duckdb(
                 score_a_samples.append(float(h["score_a"]))
             if h.get("score_b") is not None:
                 score_b_samples.append(float(h["score_b"]))
+            if h.get("score_c") is not None:
+                score_c_samples.append(float(h["score_c"]))
 
         # P0 trade-level execution simulation (deduplicated by date & code, primary_pattern attribution)
         if include_trade_details:
@@ -2053,6 +2314,8 @@ def replay_volume_price_watch_duckdb(
                 outcomes[split_name]["path_a"].append(rec)
             if "B" in h["hit_patterns"]:
                 outcomes[split_name]["path_b"].append(rec)
+            if "C" in h["hit_patterns"]:
+                outcomes[split_name]["path_c"].append(rec)
 
     def _dist(vals: list[float]) -> dict[str, Any]:
         if not vals:
@@ -2078,6 +2341,7 @@ def replay_volume_price_watch_duckdb(
             "tuning_ratio": tuning_ratio,
             "top_n": cfg.top_n,
             "min_display_score": cfg.min_display_score,
+            "enable_c": bool(getattr(cfg, "enable_c", False)),
             "hold_days": hold_days,
             "exit_mode": exit_mode,
             "gap_filter": gap_filter,
@@ -2093,7 +2357,13 @@ def replay_volume_price_watch_duckdb(
         "daily_averages": {
             "hit_a": round(sum(r["hit_a"] for r in daily_records) / n_days, 2) if n_days else 0.0,
             "hit_b": round(sum(r["hit_b"] for r in daily_records) / n_days, 2) if n_days else 0.0,
+            "hit_c": round(sum(r["hit_c"] for r in daily_records) / n_days, 2) if n_days else 0.0,
             "both_hit": round(sum(r["both_hit"] for r in daily_records) / n_days, 2) if n_days else 0.0,
+            "multi_hit": round(sum(r["multi_hit"] for r in daily_records) / n_days, 2) if n_days else 0.0,
+            "pattern_counts": {
+                key: round(sum(r["pattern_counts"][key] for r in daily_records) / n_days, 2) if n_days else 0.0
+                for key in ("A", "B", "C", "A+B", "A+C", "B+C", "A+B+C")
+            },
             "dedup_hit": round(sum(r["dedup_hit"] for r in daily_records) / n_days, 2) if n_days else 0.0,
             "passed_threshold": round(sum(r["passed_threshold"] for r in daily_records) / n_days, 2) if n_days else 0.0,
             "displayed": round(sum(r["displayed"] for r in daily_records) / n_days, 2) if n_days else 0.0,
@@ -2102,6 +2372,7 @@ def replay_volume_price_watch_duckdb(
             "merged": _dist(score_samples),
             "path_a": _dist(score_a_samples),
             "path_b": _dist(score_b_samples),
+            "path_c": _dist(score_c_samples),
         },
         "outcomes": {
             split: {grp: _summarize_forward_outcomes(recs) for grp, recs in grp_map.items()}
@@ -2131,6 +2402,7 @@ def replay_volume_price_watch_duckdb(
                 "displayed_top20": [t for t in s_trades if t["in_displayed_top20"]],
                 "displayed_a": [t for t in s_trades if t["in_displayed_top20"] and t["primary_pattern"] == "A"],
                 "displayed_b": [t for t in s_trades if t["in_displayed_top20"] and t["primary_pattern"] == "B"],
+                "displayed_c": [t for t in s_trades if t["in_displayed_top20"] and t["primary_pattern"] == "C"],
             }
             payoff_summary[split] = {
                 "by_cost_bps": {

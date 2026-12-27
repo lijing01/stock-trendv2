@@ -25,7 +25,7 @@ from .volume_price_payoff import ZERO_RETURN_EPS, compute_payoff_metrics
 
 
 VP_RESONANCE_SCHEMA_VERSION = 1
-VP_RESONANCE_RULE_VERSION = "vp_resonance_v1"
+VP_RESONANCE_RULE_VERSION = "vp_resonance_v2_c"
 VP_RESONANCE_SIM_VERSION = "vp_payoff_sim_v1"
 VP_RESONANCE_BASELINE_VERSION = "baseline_v1"
 VP_RESONANCE_ROLE_MODEL_VERSION = "m4_role_v1"
@@ -270,6 +270,7 @@ def compute_resonance_content_digest(payload: Mapping[str, Any]) -> str:
     return sha256_json(
         {
             "rule_version": payload.get("rule_version"),
+            **({"c_enabled": payload["c_enabled"]} if "c_enabled" in payload else {}),
             "source": payload.get("source"),
             "trade_date": payload.get("trade_date"),
             "watch_fingerprint": payload.get("watch_fingerprint"),
@@ -1063,6 +1064,8 @@ def build_volume_price_resonance(
             "保留原名次顺序且不补位；行业主力净流入由原始元换算为万元展示；不构成投资建议，任何结果均不自动替换原榜。"
         ),
     }
+    if isinstance(watch_payload.get("c_enabled"), bool):
+        payload["c_enabled"] = watch_payload["c_enabled"]
     payload["content_digest"] = compute_resonance_content_digest(payload)
     return payload
 
