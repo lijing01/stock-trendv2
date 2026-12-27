@@ -21,7 +21,9 @@ State machine per day_key = (source, trade_date, rule_version):
 
 from __future__ import annotations
 
+import copy
 from datetime import date, datetime
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -114,6 +116,31 @@ CREATE TABLE IF NOT EXISTS vp_resonance_item (
 CREATE INDEX IF NOT EXISTS vp_resonance_item_run_idx
     ON vp_resonance_item(source, trade_date, rule_version, run_id);
 
+CREATE TABLE IF NOT EXISTS vp_stock_capital_observation (
+    source VARCHAR NOT NULL,
+    trade_date DATE NOT NULL,
+    rule_version VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    stock_code VARCHAR NOT NULL,
+    observation_version VARCHAR NOT NULL,
+    stock_name VARCHAR,
+    observation_digest VARCHAR NOT NULL,
+    batch_digest VARCHAR,
+    resonance_status VARCHAR NOT NULL,
+    reason VARCHAR,
+    main_net_amount_yuan DOUBLE,
+    amount_yuan DOUBLE,
+    ratio_pct DOUBLE,
+    market INTEGER,
+    server_update_date VARCHAR,
+    server_update_time VARCHAR,
+    raw_observation JSON,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY(source, trade_date, rule_version, run_id, stock_code, observation_version)
+);
+CREATE INDEX IF NOT EXISTS vp_stock_capital_observation_run_idx
+    ON vp_stock_capital_observation(source, trade_date, rule_version, run_id);
+
 CREATE TABLE IF NOT EXISTS vp_resonance_outcome (
     source VARCHAR NOT NULL,
     trade_date DATE NOT NULL,
@@ -170,6 +197,10 @@ CREATE TABLE IF NOT EXISTS vp_resonance_exclusion_log (
 """
 
 
+class StockCapitalObservationWriteError(RuntimeError):
+    """Raised when the optional stock-capital snapshot cannot be frozen."""
+
+
 def _now_shanghai(value: datetime | None = None) -> datetime:
     dt = value or datetime.now(SHANGHAI)
     return dt.replace(tzinfo=SHANGHAI) if dt.tzinfo is None else dt.astimezone(SHANGHAI)
@@ -215,6 +246,61 @@ def _read_json_file(path: Path) -> dict[str, Any] | None:
 
 def ensure_vp_resonance_tables(db: Any) -> None:
     db.execute(_VP_RESONANCE_DDL)
+
+
+def _verified_stock_capital(db, key, summary, selected_count):
+    """Recompute the digest from persisted values, including the empty-board case."""
+    from .vp_stock_flow import STOCK_CAPITAL_VERSION, set_stock_capital
+
+    if summary.get("stock_capital_version") != STOCK_CAPITAL_VERSION:
+        return None
+    digest = summary.get("stock_capital_digest")
+    if not digest:
+        return None
+    cursor = db.execute(
+        """SELECT stock_code, resonance_status AS status, reason, main_net_amount_yuan,
+                  amount_yuan, ratio_pct, market, server_update_date, server_update_time,
+                  batch_digest, observation_digest
+           FROM vp_stock_capital_observation
+           WHERE source=? AND trade_date=? AND rule_version=? AND run_id=? AND observation_version=?
+           ORDER BY stock_code""",
+        [*key, STOCK_CAPITAL_VERSION],
+    )
+    fields = [col[0] for col in cursor.description[1:-1]]
+    rows = cursor.fetchall()
+    if len(rows) != selected_count or any(row[-1] != digest for row in rows):
+        return None
+    by_code = {row[0]: dict(zip(fields, row[1:-1])) for row in rows}
+    snapshot = dict(source=key[0], trade_date=key[1].isoformat(),
+                    items=[dict(stock_code=code, selected=True) for code in by_code])
+    try:
+        set_stock_capital(snapshot, by_code)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return by_code if snapshot["stock_capital_digest"] == digest else None
+
+
+def restore_stock_capital(db: Any, payload: Mapping[str, Any]) -> bool:
+    """Use only the verified, first published observation on reruns and intraday."""
+    from .vp_stock_flow import set_stock_capital
+
+    if not isinstance(payload, dict) or not _table_exists(db, "vp_stock_capital_observation"):
+        return False
+    key = [payload["source"], _parse_date_val(payload["trade_date"]), payload["rule_version"]]
+    published = db.execute(
+        """SELECT run_id, payload_summary, selected_count FROM vp_resonance_run
+           WHERE source=? AND trade_date=? AND rule_version=? AND status='published'
+           ORDER BY published_at ASC LIMIT 1""", key,
+    ).fetchone()
+    if not published:
+        return False
+    run_id, summary, count = published
+    by_code = _verified_stock_capital(db, [*key, run_id], json.loads(summary or "{}"), count)
+    if by_code is None or set(by_code) != {r["stock_code"] for r in payload["items"] if r["selected"]}:
+        return False
+    set_stock_capital(payload, by_code)
+    payload["stock_capital_restored"] = True
+    return True
 
 
 def _table_exists(db: Any, table_name: str) -> bool:
@@ -273,6 +359,26 @@ def _inspect_published_evidence(
         if isinstance(vpr, Mapping) and vpr.get("content_digest")
         else None
     )
+    sel_stock_capital_digest = (
+        str(vpr.get("stock_capital_digest"))
+        if isinstance(vpr, Mapping) and vpr.get("stock_capital_digest")
+        else None
+    )
+    if sel_stock_capital_digest is not None:
+        try:
+            from .vp_stock_flow import stock_capital_digest
+
+            computed_stock_capital_digest = stock_capital_digest(vpr)
+        except (KeyError, TypeError, ValueError):
+            return {"state": "incomplete", "reason": "stock_capital_payload_invalid", "metadata": meta}
+        if computed_stock_capital_digest != sel_stock_capital_digest:
+            return {"state": "incomplete", "reason": "stock_capital_digest_mismatch", "metadata": meta}
+    summary = meta.get("vp_resonance_summary")
+    meta_stock_capital_digest = (
+        str(summary.get("stock_capital_digest"))
+        if isinstance(summary, Mapping) and summary.get("stock_capital_digest")
+        else None
+    )
 
     return {
         "state": "valid",
@@ -280,7 +386,47 @@ def _inspect_published_evidence(
         "report_sha256": actual_report_sha,
         "selection_sha256": actual_sel_sha,
         "selection_content_digest": sel_content_digest,
+        "selection_stock_capital_digest": sel_stock_capital_digest,
+        "stock_capital_all_unknown": bool(sel_stock_capital_digest) and all(
+            row["stock_capital"].get("status") == "unknown" for row in vpr["items"] if row["selected"]
+        ),
+        "metadata_stock_capital_digest": meta_stock_capital_digest,
     }
+
+
+def _stock_capital_evidence_matches(
+    db: Any,
+    *,
+    source: str,
+    trade_date: date,
+    rule_version: str,
+    run_id: str,
+    evidence: Mapping[str, Any],
+    tracking: Mapping[str, Any],
+) -> bool:
+    key = [source, trade_date, rule_version, run_id]
+    run = db.execute(
+        """SELECT payload_summary, selected_count FROM vp_resonance_run
+           WHERE source=? AND trade_date=? AND rule_version=? AND run_id=?""", key,
+    ).fetchone()
+    if not run:
+        return False
+    summary = json.loads(run[0] or "{}")
+    digest = summary.get("stock_capital_digest")
+    selection_digest = evidence.get("selection_stock_capital_digest")
+    if selection_digest != evidence.get("metadata_stock_capital_digest"):
+        return False
+    if not digest:
+        # Legacy runs have no digest. Observation write failures display only unknowns.
+        return selection_digest is None or (
+            tracking.get("stock_capital_status") == "unavailable"
+            and evidence.get("stock_capital_all_unknown")
+        )
+    return (
+        selection_digest == digest
+        and tracking.get("stock_capital_digest") == digest
+        and _verified_stock_capital(db, key, summary, run[1]) is not None
+    )
 
 
 def _reconcile_staged_row_in_tx(
@@ -336,6 +482,15 @@ def _reconcile_staged_row_in_tx(
             and evidence.get("report_sha256") == staged_report_sha
             and evidence.get("selection_sha256") == staged_sel_sha
             and evidence.get("selection_content_digest") == content_digest
+            and _stock_capital_evidence_matches(
+                db,
+                source=source,
+                trade_date=trade_date,
+                rule_version=rule_version,
+                run_id=run_id,
+                evidence=evidence,
+                tracking=track,
+            )
         ):
             db.execute(
                 """UPDATE vp_resonance_run
@@ -489,6 +644,8 @@ def _insert_run_and_items_in_tx(
             "main_net_amount_unit": resonance_payload.get("main_net_amount_unit"),
             "role_batch_status": batch.get("role_batch_status"),
             "members_observed_at": batch.get("members_observed_at"),
+            "stock_capital_version": resonance_payload.get("stock_capital_version"),
+            "stock_capital_digest": resonance_payload.get("stock_capital_digest"),
         }
     )
 
@@ -579,8 +736,89 @@ def _insert_run_and_items_in_tx(
             item_values,
         )
 
+    try:
+        _insert_stock_capital_observations_in_tx(
+            db,
+            resonance_payload,
+            run_id=run_id,
+            now_dt=now_dt,
+        )
+    except Exception as exc:
+        raise StockCapitalObservationWriteError(str(exc)) from exc
 
-def stage_resonance_run(
+
+def _insert_stock_capital_observations_in_tx(
+    db: Any,
+    resonance_payload: Mapping[str, Any],
+    *,
+    run_id: str,
+    now_dt: datetime,
+) -> int:
+    """Freeze selected-item stock capital in the same transaction as the run."""
+    observation_digest = resonance_payload.get("stock_capital_digest")
+    observation_version = resonance_payload.get("stock_capital_version")
+    if not observation_digest or not observation_version:
+        return 0
+
+    source = str(resonance_payload["source"])
+    trade_date = _parse_date_val(resonance_payload["trade_date"])
+    rule_version = str(resonance_payload["rule_version"])
+    values: list[list[Any]] = []
+    batch_digests: set[str | None] = set()
+    for item in resonance_payload.get("items") or ():
+        if not isinstance(item, Mapping) or not item.get("selected"):
+            continue
+        observation = item.get("stock_capital")
+        if not isinstance(observation, Mapping):
+            continue
+        batch_digests.add(
+            str(observation["batch_digest"])
+            if observation.get("batch_digest") is not None
+            else None
+        )
+        values.append(
+            [
+                source,
+                trade_date,
+                rule_version,
+                run_id,
+                str(item["stock_code"]),
+                str(observation_version),
+                item.get("stock_name"),
+                str(observation_digest),
+                observation.get("batch_digest"),
+                str(observation.get("status") or "unknown"),
+                observation.get("reason"),
+                observation.get("main_net_amount_yuan"),
+                observation.get("amount_yuan"),
+                observation.get("ratio_pct"),
+                observation.get("market"),
+                observation.get("server_update_date"),
+                observation.get("server_update_time"),
+                canonical_json(observation),
+                now_dt,
+            ]
+        )
+    expected = int((resonance_payload.get("counts") or {}).get("selected_count") or 0)
+    if len(values) != expected:
+        raise ValueError("selected stock-capital observations are missing")
+    if not values:
+        return 0
+    if len(batch_digests) > 1:
+        raise ValueError("selected stock-capital observations use multiple quote batches")
+    db.executemany(
+        """INSERT INTO vp_stock_capital_observation (
+            source, trade_date, rule_version, run_id, stock_code,
+            observation_version, stock_name, observation_digest, batch_digest,
+            resonance_status, reason, main_net_amount_yuan, amount_yuan, ratio_pct,
+            market, server_update_date, server_update_time, raw_observation, created_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        values,
+    )
+    return len(values)
+
+
+def _stage_resonance_run_once(
     db_path: Path | str,
     resonance_payload: Mapping[str, Any],
     *,
@@ -610,6 +848,7 @@ def stage_resonance_run(
     rule_version = str(resonance_payload["rule_version"])
     content_digest = str(resonance_payload["content_digest"])
     watch_fp = str(resonance_payload.get("watch_fingerprint") or "")
+    incoming_stock_capital_digest = resonance_payload.get("stock_capital_digest")
 
     evidence = _inspect_published_evidence(output, metadata_path, selection_path=selection_path)
 
@@ -658,6 +897,12 @@ def stage_resonance_run(
             if pub_row is not None:
                 pub_run_id, pub_digest, pub_wfp = str(pub_row[0]), str(pub_row[1]), str(pub_row[2])
                 if pub_digest == content_digest:
+                    restored = restore_stock_capital(db, resonance_payload)
+                    if not restored and isinstance(resonance_payload, dict):
+                        from .vp_stock_flow import mark_unavailable
+
+                        mark_unavailable(resonance_payload, "frozen_observation_unavailable")
+                    frozen_stock_capital_digest = resonance_payload.get("stock_capital_digest")
                     db.commit()
                     return {
                         "status": "reused_published",
@@ -667,6 +912,13 @@ def stage_resonance_run(
                         "rule_version": rule_version,
                         "content_digest": pub_digest,
                         "watch_fingerprint": pub_wfp,
+                        "stock_capital_restored": restored,
+                        "stock_capital_digest": frozen_stock_capital_digest,
+                        "stock_capital_digest_changed": bool(
+                            restored
+                            and incoming_stock_capital_digest
+                            and incoming_stock_capital_digest != frozen_stock_capital_digest
+                        ),
                         "reconciled_prior_staged": reconciled_actions,
                     }
                 # Different business content for an already-published day_key -> record independent conflict
@@ -712,11 +964,55 @@ def stage_resonance_run(
                 "rule_version": rule_version,
                 "content_digest": content_digest,
                 "watch_fingerprint": watch_fp,
+                "stock_capital_digest": resonance_payload.get("stock_capital_digest"),
                 "reconciled_prior_staged": reconciled_actions,
             }
         except Exception:
             db.rollback()
             raise
+
+
+def stage_resonance_run(
+    db_path: Path | str,
+    resonance_payload: Mapping[str, Any],
+    *,
+    output: Path | None = None,
+    metadata_path: Path | None = None,
+    selection_path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Stage a run, degrading to the original resonance payload if observation write fails."""
+    try:
+        return _stage_resonance_run_once(
+            db_path,
+            resonance_payload,
+            output=output,
+            metadata_path=metadata_path,
+            selection_path=selection_path,
+            now=now,
+        )
+    except StockCapitalObservationWriteError as exc:
+        fallback = copy.deepcopy(dict(resonance_payload))
+        for key in ("stock_capital_digest", "stock_capital_summary"):
+            fallback.pop(key, None)
+        for item in fallback.get("items") or ():
+            if isinstance(item, dict):
+                item.pop("stock_capital", None)
+        tracking = _stage_resonance_run_once(
+            db_path,
+            fallback,
+            output=output,
+            metadata_path=metadata_path,
+            selection_path=selection_path,
+            now=now,
+        )
+        if isinstance(resonance_payload, dict):
+            from .vp_stock_flow import mark_unavailable
+
+            mark_unavailable(resonance_payload, "个股资金观察写入失败")
+        tracking["stock_capital_status"] = "unavailable"
+        tracking["stock_capital_error"] = str(exc)
+        return tracking
 
 
 def record_resonance_exclusion(
@@ -905,6 +1201,18 @@ def confirm_resonance_publication(
                 ],
             ).fetchone()
             if matched is None:
+                db.commit()
+                return False
+
+            if not _stock_capital_evidence_matches(
+                db,
+                source=source,
+                trade_date=trade_date,
+                rule_version=rule_version,
+                run_id=run_id,
+                evidence=evidence,
+                tracking=track,
+            ):
                 db.commit()
                 return False
 

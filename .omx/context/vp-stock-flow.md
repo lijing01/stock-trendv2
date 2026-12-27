@@ -1,0 +1,1 @@
+用户只要计划。2026-12-25 报告为 preview_warn，5 只里正 3 负 2，仅作展示验收。rotation_runner.py:1707,1801,1824,2194 已传递收盘行情，需验证同批。sector_capital.py:107-127 定义元和占比。rotation_report.py:1598 共振表。volume_price_resonance_tracking.py:1-19,86,1026,1187 管发布与结果。沿用 prd-vp-resonance.md:27-29 验证约定。

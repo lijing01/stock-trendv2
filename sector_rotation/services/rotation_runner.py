@@ -1257,6 +1257,7 @@ def _build_volume_price_resonance_and_stage(
         VP_RESONANCE_RULE_VERSION,
         build_volume_price_resonance,
     )
+    from .vp_stock_flow import attach_close_observations, attach_stock_flow_review
     from .volume_price_resonance_tracking import (
         build_confirmed_resonance_review,
         record_resonance_exclusion,
@@ -1294,6 +1295,7 @@ def _build_volume_price_resonance_and_stage(
             min_capital_coverage=float(getattr(config, "sector_capital_min_coverage", 0.80)),
             prior_confirmed_review=confirmed_review,
         )
+        attach_stock_flow_review(payload, db_path, calendar)
         return payload, {"status": "read_only", "reason": "盘中仅展示最近已确认收盘回顾"}
 
     # Close mode: read prior confirmed review BEFORE staging today's run (never includes unconfirmed runs)
@@ -1359,6 +1361,8 @@ def _build_volume_price_resonance_and_stage(
         review=prior_review,
     )
 
+    attach_stock_flow_review(payload, db_path, calendar)
+    attach_close_observations(payload, resonance_context, hy_capital_rows)
     tracking_info: dict[str, Any] = {
         "status": "preview_only",
         "reason": payload.get("status_reason"),
@@ -1390,6 +1394,8 @@ def _build_volume_price_resonance_and_stage(
                 "rule_version": payload.get("rule_version"),
                 "content_digest": payload.get("content_digest"),
             }
+    if tracking_info.get("stock_capital_digest_changed"):
+        payload["stock_capital_digest_changed"] = True
     return payload, tracking_info
 
 
@@ -2193,6 +2199,12 @@ def run(
                     sc_info = mc_info.get("sector_capital")
             if isinstance(sc_info, dict) and sc_info.get("industry_members_digest"):
                 resonance_context_box["m4_members_digest"] = str(sc_info["industry_members_digest"])
+                if sc_info.get("written") and sc_info.get("quote_batch_digest"):
+                    resonance_context_box.update(
+                        close_quotes=close_quote_records_box,
+                        quote_batch_digest=sc_info["quote_batch_digest"],
+                        quote_captured_at=sc_info.get("quote_captured_at"),
+                    )
         vp_watch_members_digest_box: dict[str, Any] = {}
 
         sector_capital, sector_capital_summary = _build_sector_capital_report(
@@ -2536,6 +2548,8 @@ def run(
                 "unknown_count": int(vpr_counts.get("unknown_count") or 0),
                 "content_digest": volume_price_resonance.get("content_digest"),
                 "watch_fingerprint": volume_price_resonance.get("watch_fingerprint"),
+                "stock_capital_digest": volume_price_resonance.get("stock_capital_digest"),
+                "stock_capital_summary": volume_price_resonance.get("stock_capital_summary"),
             }
         if stock_charts is not None and isinstance(stock_charts.get("summary"), dict):
             metadata["stock_charts_summary"] = stock_charts["summary"]

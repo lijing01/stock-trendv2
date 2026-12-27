@@ -1620,4 +1620,9 @@ def sync_sector_capital_close_snapshot(
     persist_res = persist_sector_capital_close(repo, batch, config=cfg, force=force)
     if isinstance(persist_res, dict) and hy_digest is not None:
         persist_res = dict(persist_res, industry_members_digest=hy_digest)
+        if persist_res.get("written"):
+            from .vp_stock_flow import quote_batch_digest
+
+            persist_res["quote_batch_digest"] = quote_batch_digest(records_list)
+            persist_res["quote_captured_at"] = batch.captured_at.isoformat()
     return batch, persist_res
